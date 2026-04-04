@@ -38,10 +38,23 @@ WAN22_MODEL_REGISTRY = [
         "model_class": WanTextEncoder,
     },
     {
+        # Example: ModelConfig(model_id="Wan-AI/Wan2.1-T2V-1.3B", origin_file_pattern="diffusion_pytorch_model*.safetensors")
+        "model_hash": "9269f8db9040a9d860eaca435be61814",
+        "model_name": "wan_video_dit",
+        "model_class": WanVideoDiT,
+    },
+    {
         # Example: ModelConfig(model_id="Wan-AI/Wan2.2-TI2V-5B", origin_file_pattern="diffusion_pytorch_model*.safetensors")
         "model_hash": "1f5ab7703c6fc803fdded85ff040c316",
         "model_name": "wan_video_dit",
         "model_class": WanVideoDiT,
+    },
+    {
+        # Example: ModelConfig(model_id="Wan-AI/Wan2.1-T2V-1.3B", origin_file_pattern="Wan2.1_VAE.pth")
+        "model_hash": "ccc42284ea13e1ad04693284c7a09be6",
+        "model_name": "wan_video_vae",
+        "model_class": WanVideoVAE38,
+        "state_dict_converter": wan_video_vae_state_dict_converter,
     },
     {
         # Example: ModelConfig(model_id="Wan-AI/Wan2.2-TI2V-5B", origin_file_pattern="Wan2.2_VAE.pth")
@@ -122,16 +135,22 @@ def _load_registered_model(
     return model
 
 
-def _resolve_configs(model_id: str, tokenizer_model_id: str, redirect_common_files: bool = True):
+def _resolve_configs(
+    model_id: str,
+    tokenizer_model_id: str,
+    redirect_common_files: bool = True,
+    vae_origin_file_pattern: str = "Wan2.2_VAE.pth",
+):
     dit_config = ModelConfig(model_id=model_id, origin_file_pattern="diffusion_pytorch_model*.safetensors")
     text_config = ModelConfig(model_id=model_id, origin_file_pattern="models_t5_umt5-xxl-enc-bf16.pth")
-    vae_config = ModelConfig(model_id=model_id, origin_file_pattern="Wan2.2_VAE.pth")
+    vae_config = ModelConfig(model_id=model_id, origin_file_pattern=vae_origin_file_pattern)
     tokenizer_config = ModelConfig(model_id=tokenizer_model_id, origin_file_pattern="google/umt5-xxl/")
 
     if redirect_common_files:
         redirect_dict = {
             "models_t5_umt5-xxl-enc-bf16.pth": ("DiffSynth-Studio/Wan-Series-Converted-Safetensors", "models_t5_umt5-xxl-enc-bf16.safetensors"),
             "Wan2.2_VAE.pth": ("DiffSynth-Studio/Wan-Series-Converted-Safetensors", "Wan2.2_VAE.safetensors"),
+            "Wan2.1_VAE.pth": ("DiffSynth-Studio/Wan-Series-Converted-Safetensors", "Wan2.1_VAE.safetensors"),
         }
         text_config.model_id, text_config.origin_file_pattern = redirect_dict[text_config.origin_file_pattern]
         vae_config.model_id, vae_config.origin_file_pattern = redirect_dict[vae_config.origin_file_pattern]
@@ -148,18 +167,20 @@ def load_wan22_ti2v_5b_components(
     dit_config: dict[str, Any] | None = None,
     skip_dit_load_from_pretrain: bool = False,
     load_text_encoder: bool = True,
+    vae_origin_file_pattern: str = "Wan2.2_VAE.pth",
 ):
-    logger.info("Loading Wan2.2-TI2V-5B components...")
+    logger.info("Loading Wan video components...")
     start = time.time()
 
     if dit_config is None:
-        raise ValueError("`dit_config` is required for Wan2.2-TI2V-5B loading.")
+        raise ValueError("`dit_config` is required for Wan video loading.")
     validated_dit_config = _validate_dit_config(dit_config)
 
     dit_model_config, text_config, vae_config, tokenizer_config = _resolve_configs(
         model_id=model_id,
         tokenizer_model_id=tokenizer_model_id,
         redirect_common_files=redirect_common_files,
+        vae_origin_file_pattern=vae_origin_file_pattern,
     )
 
     vae_config.download_if_necessary()
@@ -208,7 +229,7 @@ def load_wan22_ti2v_5b_components(
             "training must provide cached `context/context_mask`."
         )
     vae: WanVideoVAE38 = _load_registered_model(vae_config.path, "wan_video_vae", torch_dtype=torch_dtype, device=device)
-    logger.info("Finished loading Wan2.2-TI2V-5B components in %.2f seconds.", time.time() - start)
+    logger.info("Finished loading Wan video components in %.2f seconds.", time.time() - start)
     return Wan22LoadedComponents(
         dit=dit,
         vae=vae,

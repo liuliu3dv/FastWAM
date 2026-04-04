@@ -1,0 +1,24 @@
+# @package _global_
+
+defaults:
+  - override /data: debug_smoke
+  - override /model: fastwam_wan21_1_3b
+  - _self_
+
+batch_size: 1
+num_workers: 0
+
+model:
+  mot_checkpoint_mixed_attn: false
+
+lr_scheduler_type: "constant"
+learning_rate: 1e-4
+num_epochs: 1
+max_steps: 1
+log_every: 1
+save_every: 1
+eval_every: 1
+
+gradient_accumulation_steps: 1
+weight_decay: 0.0
+resume: null
