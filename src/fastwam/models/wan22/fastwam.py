@@ -103,6 +103,8 @@ class FastWAM(torch.nn.Module):
         action_dit_pretrained_path: str | None = None,
         skip_dit_load_from_pretrain: bool = False,
         mot_checkpoint_mixed_attn: bool = True,
+        autoencoder_type: str = "wan_vae",
+        autoencoder_config: dict[str, Any] | None = None,
         video_train_shift: float = 5.0,
         video_infer_shift: float = 5.0,
         video_num_train_timesteps: int = 1000,
@@ -127,6 +129,8 @@ class FastWAM(torch.nn.Module):
             dit_config=video_dit_config,
             skip_dit_load_from_pretrain=skip_dit_load_from_pretrain,
             load_text_encoder=load_text_encoder,
+            autoencoder_type=autoencoder_type,
+            autoencoder_config=autoencoder_config,
         )
 
         video_expert = components.dit
@@ -197,6 +201,21 @@ class FastWAM(torch.nn.Module):
         if num_frames % 4 != 1:
             num_frames = (num_frames + 3) // 4 * 4 + 1
         return height, width, num_frames
+
+    def _vae_temporal_factor(self) -> int:
+        factor = int(getattr(self.vae, "temporal_downsample_factor", 1))
+        if factor <= 0:
+            raise ValueError(f"`vae.temporal_downsample_factor` must be positive, got {factor}.")
+        return factor
+
+    def _validate_num_frames(self, num_frames: int) -> None:
+        temporal_factor = self._vae_temporal_factor()
+        if num_frames <= 0:
+            raise ValueError(f"`num_frames` must be positive, got {num_frames}")
+        if (num_frames - 1) % temporal_factor != 0:
+            raise ValueError(
+                f"`num_frames` must satisfy (T - 1) % {temporal_factor} == 0, got {num_frames}"
+            )
 
     @torch.no_grad()
     def encode_prompt(self, prompt: Union[str, Sequence[str]]):
@@ -293,8 +312,7 @@ class FastWAM(torch.nn.Module):
             raise ValueError(
                 f"Video spatial dims must be multiples of 16, got H={height}, W={width}"
             )
-        if num_frames % 4 != 1:
-            raise ValueError(f"Video T must satisfy T % 4 == 1, got T={num_frames}")
+        self._validate_num_frames(num_frames)
         if num_frames <= 1:
             raise ValueError(f"Video T must be > 1 for action-conditioned training, got T={num_frames}")
 
@@ -417,9 +435,7 @@ class FastWAM(torch.nn.Module):
         if image_is_pad is None:
             return video_loss_token.mean(dim=1)
 
-        temporal_factor = int(self.vae.temporal_downsample_factor)
-        if temporal_factor <= 0:
-            raise ValueError(f"`vae.temporal_downsample_factor` must be positive, got {temporal_factor}.")
+        temporal_factor = self._vae_temporal_factor()
         if image_is_pad.shape[1] < 1:
             raise ValueError("`image_is_pad` must contain at least one frame.")
         if (image_is_pad.shape[1] - 1) % temporal_factor != 0:
@@ -767,15 +783,12 @@ class FastWAM(torch.nn.Module):
                 f"`input_image` must have shape [1,3,H,W] or [3,H,W], got {tuple(input_image.shape)}"
             )
         _, _, height, width = input_image.shape
-        checked_h, checked_w, checked_t = self._check_resize_height_width(height, width, num_video_frames)
+        checked_h, checked_w, _ = self._check_resize_height_width(height, width, num_video_frames)
         if (checked_h, checked_w) != (height, width):
             raise ValueError(
                 f"`input_image` must be resized before infer, expected multiples of 16 but got HxW=({height},{width})"
             )
-        if checked_t != num_video_frames:
-            raise ValueError(
-                f"`num_video_frames` must satisfy T % 4 == 1, got {num_video_frames}"
-            )
+        self._validate_num_frames(num_video_frames)
         if action is not None:
             if action.ndim == 2:
                 action = action.unsqueeze(0)
@@ -798,7 +811,7 @@ class FastWAM(torch.nn.Module):
                 raise ValueError(f"`proprio` last dim must be {self.proprio_dim}, got {proprio.shape[1]}")
             proprio = proprio.to(device=self.device, dtype=self.torch_dtype)
 
-        latent_t = (num_video_frames - 1) // self.vae.temporal_downsample_factor + 1
+        latent_t = (num_video_frames - 1) // self._vae_temporal_factor() + 1
         latent_h = height // self.vae.upsampling_factor
         latent_w = width // self.vae.upsampling_factor
 

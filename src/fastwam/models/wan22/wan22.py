@@ -103,6 +103,21 @@ class Wan22Core(torch.nn.Module):
             num_frames = (num_frames + 3) // 4 * 4 + 1
         return height, width, num_frames
 
+    def _vae_temporal_factor(self) -> int:
+        factor = int(getattr(self.vae, "temporal_downsample_factor", 1))
+        if factor <= 0:
+            raise ValueError(f"`vae.temporal_downsample_factor` must be positive, got {factor}.")
+        return factor
+
+    def _validate_num_frames(self, num_frames: int) -> None:
+        temporal_factor = self._vae_temporal_factor()
+        if num_frames <= 0:
+            raise ValueError(f"`num_frames` must be positive, got {num_frames}")
+        if (num_frames - 1) % temporal_factor != 0:
+            raise ValueError(
+                f"`num_frames` must satisfy (T - 1) % {temporal_factor} == 0, got {num_frames}"
+            )
+
     def encode_prompt(self, prompt: Union[str, Sequence[str]]):
         ids, mask = self.tokenizer(prompt, return_mask=True, add_special_tokens=True)
         ids = ids.to(self.device)
@@ -187,8 +202,7 @@ class Wan22Core(torch.nn.Module):
             raise ValueError(
                 f"Video spatial dims must be multiples of 16, got H={height}, W={width}"
             )
-        if num_frames % 4 != 1:
-            raise ValueError(f"Video T must satisfy T % 4 == 1, got T={num_frames}")
+        self._validate_num_frames(num_frames)
 
         input_video = video.to(device=self.device, dtype=self.torch_dtype)
         input_latents = self._encode_video_latents(input_video, tiled=tiled) # [B, C, Latent_T, H', W']
@@ -295,17 +309,14 @@ class Wan22Core(torch.nn.Module):
                 f"`input_image` must have shape [1,3,H,W] or [3,H,W], got {tuple(input_image.shape)}"
             )
         _, _, height, width = input_image.shape
-        checked_h, checked_w, checked_t = self._check_resize_height_width(height, width, num_frames)
+        checked_h, checked_w, _ = self._check_resize_height_width(height, width, num_frames)
         if (checked_h, checked_w) != (height, width):
             raise ValueError(
                 f"`input_image` must be resized before infer, expected multiples of 16 but got HxW=({height},{width})"
             )
-        if checked_t != num_frames:
-            raise ValueError(
-                f"`num_frames` must satisfy T % 4 == 1, got {num_frames}"
-            )
-        
-        latent_t = (num_frames - 1) // self.vae.temporal_downsample_factor + 1
+        self._validate_num_frames(num_frames)
+
+        latent_t = (num_frames - 1) // self._vae_temporal_factor() + 1
         latent_h = height // self.vae.upsampling_factor
         latent_w = width // self.vae.upsampling_factor
 

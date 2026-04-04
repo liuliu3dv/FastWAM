@@ -1,0 +1,15 @@
+train:
+  _target_: fastwam.datasets.debug_dataset.DebugSmokeDataset
+  length: 2
+  num_frames: 2
+  height: 224
+  width: 224
+  action_output_dim: 7
+  proprio_output_dim: 8
+  context_len: 4
+  text_dim: 4096
+  processor:
+    action_output_dim: ${data.train.action_output_dim}
+    proprio_output_dim: ${data.train.proprio_output_dim}
+
+val: null
