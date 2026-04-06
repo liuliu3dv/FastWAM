@@ -1,3 +1,4 @@
+import os
 from typing import Any, Optional, Sequence, Union
 
 import torch
@@ -117,6 +118,8 @@ class FastWAM(torch.nn.Module):
         if "text_dim" not in video_dit_config:
             raise ValueError("`video_dit_config['text_dim']` is required for FastWAM.")
 
+        vae_origin_file_pattern = "Wan2.1_VAE.pth" if "Wan2.1-T2V-1.3B" in str(model_id) else "Wan2.2_VAE.pth"
+
         components = load_wan22_ti2v_5b_components(
             device=device,
             torch_dtype=torch_dtype,
@@ -127,6 +130,7 @@ class FastWAM(torch.nn.Module):
             dit_config=video_dit_config,
             skip_dit_load_from_pretrain=skip_dit_load_from_pretrain,
             load_text_encoder=load_text_encoder,
+            vae_origin_file_pattern=vae_origin_file_pattern,
         )
 
         video_expert = components.dit

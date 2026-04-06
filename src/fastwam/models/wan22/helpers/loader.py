@@ -11,7 +11,7 @@ from .state_dict_converters import (
 )
 from ..wan_video_dit import WanVideoDiT
 from ..wan_video_text_encoder import HuggingfaceTokenizer, WanTextEncoder
-from ..wan_video_vae import WanVideoVAE38
+from ..wan_video_vae import WanVideoVAE, WanVideoVAE38
 from fastwam.utils.logging_config import get_logger
 
 logger = get_logger(__name__)
@@ -21,7 +21,7 @@ SKIPPED_PRETRAIN_SENTINEL = "SKIPPED_PRETRAIN"
 @dataclass
 class Wan22LoadedComponents:
     dit: WanVideoDiT
-    vae: WanVideoVAE38
+    vae: WanVideoVAE
     text_encoder: WanTextEncoder | None
     tokenizer: HuggingfaceTokenizer | None
     dit_path: str
@@ -53,7 +53,7 @@ WAN22_MODEL_REGISTRY = [
         # Example: ModelConfig(model_id="Wan-AI/Wan2.1-T2V-1.3B", origin_file_pattern="Wan2.1_VAE.pth")
         "model_hash": "ccc42284ea13e1ad04693284c7a09be6",
         "model_name": "wan_video_vae",
-        "model_class": WanVideoVAE38,
+        "model_class": WanVideoVAE,
         "state_dict_converter": wan_video_vae_state_dict_converter,
     },
     {
@@ -228,7 +228,7 @@ def load_wan22_ti2v_5b_components(
             "Skipping pretrained text encoder/tokenizer load (`load_text_encoder=False`); "
             "training must provide cached `context/context_mask`."
         )
-    vae: WanVideoVAE38 = _load_registered_model(vae_config.path, "wan_video_vae", torch_dtype=torch_dtype, device=device)
+    vae: WanVideoVAE = _load_registered_model(vae_config.path, "wan_video_vae", torch_dtype=torch_dtype, device=device)
     logger.info("Finished loading Wan video components in %.2f seconds.", time.time() - start)
     return Wan22LoadedComponents(
         dit=dit,

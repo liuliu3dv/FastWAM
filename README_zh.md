@@ -56,7 +56,7 @@ FastWAM/
 conda create -n fastwam python=3.10 -y
 conda activate fastwam
 pip install -U pip
-pip install torch==2.7.1+cu128 torchvision==0.22.1+cu128 --extra-index-url https://download.pytorch.org/whl/cu128
+pip install torch==2.8.0+cu128 torchvision==0.23.0+cu128 --extra-index-url https://download.pytorch.org/whl/cu128
 pip install -e .
 ```
 

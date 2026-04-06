@@ -40,6 +40,38 @@ def _mixed_precision_to_model_dtype(mixed_precision: str) -> torch.dtype:
     return torch.bfloat16
 
 
+def _resolve_mot_checkpoint_mixed_attn(mot_checkpoint_mixed_attn: bool, model_id: str) -> bool:
+    enabled = bool(mot_checkpoint_mixed_attn)
+    if not enabled:
+        return False
+
+    allow_unsafe = os.environ.get("FASTWAM_ALLOW_UNSAFE_MOT_CHECKPOINT_MIXED_ATTN", "").strip().lower()
+    if allow_unsafe in {"1", "true", "yes", "on"}:
+        return True
+
+    if "Wan2.1-T2V-1.3B" in str(model_id):
+        logger.warning(
+            "Disabling `model.mot_checkpoint_mixed_attn` for `%s`: this checkpointed mixed-attention path "
+            "is unstable here and can trigger CUDA illegal memory access during training. "
+            "Set `FASTWAM_ALLOW_UNSAFE_MOT_CHECKPOINT_MIXED_ATTN=1` to override.",
+            model_id,
+        )
+        return False
+
+    return True
+
+
+def _configure_runtime_cuda_guards(model_id: str) -> None:
+    if "Wan2.1-T2V-1.3B" in str(model_id):
+        if "FASTWAM_SDPA_BACKEND" not in os.environ:
+            os.environ["FASTWAM_SDPA_BACKEND"] = "math"
+            logger.warning(
+                "Setting FASTWAM_SDPA_BACKEND=math for `%s` to avoid unstable fused SDPA kernels on this stack. "
+                "Override with FASTWAM_SDPA_BACKEND=default|flash|efficient if needed.",
+                model_id,
+            )
+
+
 def create_wan22_model(
     model_id: str,
     tokenizer_model_id: str,
@@ -133,6 +165,12 @@ def create_fastwam(
     if not isinstance(loss, dict):
         raise ValueError(f"`loss` must be dict-like, got {type(loss)}")
 
+    mot_checkpoint_mixed_attn = _resolve_mot_checkpoint_mixed_attn(
+        mot_checkpoint_mixed_attn=mot_checkpoint_mixed_attn,
+        model_id=model_id,
+    )
+    _configure_runtime_cuda_guards(model_id=model_id)
+
     return FastWAM.from_wan22_pretrained(
         device=device,
         torch_dtype=model_dtype,
@@ -217,6 +255,12 @@ def create_fastwam_joint(
         loss = {}
     if not isinstance(loss, dict):
         raise ValueError(f"`loss` must be dict-like, got {type(loss)}")
+
+    mot_checkpoint_mixed_attn = _resolve_mot_checkpoint_mixed_attn(
+        mot_checkpoint_mixed_attn=mot_checkpoint_mixed_attn,
+        model_id=model_id,
+    )
+    _configure_runtime_cuda_guards(model_id=model_id)
 
     return FastWAMJoint.from_wan22_pretrained(
         device=device,
@@ -304,6 +348,12 @@ def create_fastwam_idm(
         loss = {}
     if not isinstance(loss, dict):
         raise ValueError(f"`loss` must be dict-like, got {type(loss)}")
+
+    mot_checkpoint_mixed_attn = _resolve_mot_checkpoint_mixed_attn(
+        mot_checkpoint_mixed_attn=mot_checkpoint_mixed_attn,
+        model_id=model_id,
+    )
+    _configure_runtime_cuda_guards(model_id=model_id)
 
     return FastWAMIDM.from_wan22_pretrained(
         device=device,

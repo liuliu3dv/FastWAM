@@ -1,3 +1,4 @@
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -5,10 +6,44 @@ import math
 from typing import Any, Dict, Tuple, Optional
 from einops import rearrange
 from .helpers.gradient import gradient_checkpoint_forward
+from contextlib import nullcontext
+
+try:
+    from torch.nn.attention import sdpa_kernel, SDPBackend
+except Exception:
+    sdpa_kernel = None
+    SDPBackend = None
 
 from fastwam.utils.logging_config import get_logger
 
 logger = get_logger(__name__)
+
+
+_SDPA_BACKEND_LOGGED = False
+
+
+def _select_sdpa_context():
+    global _SDPA_BACKEND_LOGGED
+    backend = os.environ.get("FASTWAM_SDPA_BACKEND", "").strip().lower()
+    if not backend or backend == "default" or sdpa_kernel is None or SDPBackend is None:
+        return nullcontext()
+
+    backend_map = {
+        "math": getattr(SDPBackend, "MATH", None),
+        "flash": getattr(SDPBackend, "FLASH_ATTENTION", None),
+        "efficient": getattr(SDPBackend, "EFFICIENT_ATTENTION", None),
+    }
+    selected = backend_map.get(backend)
+    if selected is None:
+        if not _SDPA_BACKEND_LOGGED:
+            logger.warning("Ignoring unsupported FASTWAM_SDPA_BACKEND=%r; using PyTorch default SDPA backend.", backend)
+            _SDPA_BACKEND_LOGGED = True
+        return nullcontext()
+
+    if not _SDPA_BACKEND_LOGGED:
+        logger.warning("Using FASTWAM_SDPA_BACKEND=%s for scaled_dot_product_attention.", backend)
+        _SDPA_BACKEND_LOGGED = True
+    return sdpa_kernel(backends=[selected])
 
     
 def flash_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, num_heads: int, ctx_mask: Optional[torch.Tensor] = None, compatibility_mode=True):
@@ -16,7 +51,8 @@ def flash_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, num_heads
         q = rearrange(q, "b s (n d) -> b n s d", n=num_heads)
         k = rearrange(k, "b s (n d) -> b n s d", n=num_heads)
         v = rearrange(v, "b s (n d) -> b n s d", n=num_heads)
-        x = F.scaled_dot_product_attention(q, k, v, attn_mask=ctx_mask)
+        with _select_sdpa_context():
+            x = F.scaled_dot_product_attention(q, k, v, attn_mask=ctx_mask)
         x = rearrange(x, "b n s d -> b s (n d)", n=num_heads)
         return x
     else:

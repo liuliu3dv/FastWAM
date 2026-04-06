@@ -1,5 +1,8 @@
 
 # Misc
+# AIDI / RoboOrchard local upload staging (UPLOAD_DIR copy target)
+.aidi_workspace/
+
 outputs/
 checkpoints
 data/*
