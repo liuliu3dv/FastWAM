@@ -11,7 +11,7 @@ import numpy as np
 import torch
 from accelerate import Accelerator
 from omegaconf import DictConfig
-from PIL import Image
+from PIL import Image, ImageDraw
 from torch.optim.lr_scheduler import ConstantLR, CosineAnnealingLR, LinearLR, SequentialLR
 from torch.utils.data import DataLoader
 
@@ -23,6 +23,11 @@ from .utils.video_io import save_mp4
 from .utils.video_metrics import pil_frames_to_video_tensor, video_psnr, video_ssim
 
 logger = get_logger(__name__)
+
+try:
+    from torch.utils.tensorboard import SummaryWriter
+except ImportError:
+    SummaryWriter = None
 
 
 class Wan22Trainer:
@@ -43,9 +48,11 @@ class Wan22Trainer:
         self.save_every = int(cfg.save_every)
         self.eval_every = int(cfg.eval_every)
         self.eval_num_inference_steps = int(cfg.eval_num_inference_steps)
+        self.tb_visualize_every = int(cfg.get("tb_visualize_every", 1000))
         self.gradient_accumulation_steps = int(cfg.gradient_accumulation_steps)
         self.max_grad_norm = float(cfg.max_grad_norm)
         self.seed = int(cfg.seed)
+        self.tensorboard_root = os.environ.get("FASTWAM_TENSORBOARD_ROOT", "/job_tboard")
         
         self.resume = cfg.resume
         self.mixed_precision = str(cfg.mixed_precision).strip().lower()
@@ -126,7 +133,9 @@ class Wan22Trainer:
         )
         self.optimizer.zero_grad(set_to_none=True)
         self.wandb_run = None
+        self.tb_writer = None
         self._init_wandb()
+        self._init_tensorboard()
         self._resume_or_load_checkpoint()
 
         val_size = len(self.val_dataset) if self.val_dataset is not None else len(self.train_dataset)
@@ -162,11 +171,76 @@ class Wan22Trainer:
             return
         self.wandb_run.log(payload, step=self.global_step)
 
+    def _init_tensorboard(self):
+        if not self.accelerator.is_main_process:
+            return
+        if SummaryWriter is None:
+            logger.warning("TensorBoard is unavailable; skipping SummaryWriter initialization.")
+            return
+        run_name = Path(self.output_dir).name
+        tb_dir = os.path.join(self.tensorboard_root, run_name)
+        ensure_dir(tb_dir)
+        self.tb_writer = SummaryWriter(log_dir=tb_dir)
+        logger.info("Initialized TensorBoard writer: %s", tb_dir)
+
+    def _tensorboard_log(self, payload: dict):
+        if self.tb_writer is None:
+            return
+        for key, value in payload.items():
+            if isinstance(value, (int, float)):
+                self.tb_writer.add_scalar(key, value, self.global_step)
+        self.tb_writer.flush()
+
+    def _tensorboard_log_visualization(self, image_tensor: torch.Tensor, *, tag: str = "eval/visualization"):
+        if self.tb_writer is None:
+            return
+        if image_tensor.ndim != 3 or image_tensor.shape[0] != 3:
+            raise ValueError(
+                f"Expected visualization image tensor with shape [3, H, W], got {tuple(image_tensor.shape)}"
+            )
+
+        image_tensor = image_tensor.detach().float().clamp(0.0, 1.0).cpu()
+        self.tb_writer.add_image(tag, image_tensor, self.global_step)
+        self.tb_writer.flush()
+
+    @staticmethod
+    def _annotate_preview_frame(frame: Image.Image, labels: list[str]) -> Image.Image:
+        annotated = frame.convert("RGB").copy()
+        draw = ImageDraw.Draw(annotated)
+        width, height = annotated.size
+        panel_width = max(width // max(len(labels), 1), 1)
+        text_y = 10
+        for idx, label in enumerate(labels):
+            x0 = idx * panel_width
+            draw.rectangle((x0 + 6, text_y - 4, x0 + 70, text_y + 16), fill=(0, 0, 0))
+            draw.text((x0 + 10, text_y), label, fill=(255, 255, 255))
+        return annotated
+
     def _finish_wandb(self):
         if self.wandb_run is None:
             return
         self.wandb_run.finish()
         self.wandb_run = None
+
+    def _finish_tensorboard(self):
+        if self.tb_writer is None:
+            return
+        self.tb_writer.flush()
+        self.tb_writer.close()
+        self.tb_writer = None
+
+    def _shutdown_distributed(self):
+        try:
+            if hasattr(self.accelerator, "end_training"):
+                self.accelerator.end_training()
+        except Exception:
+            logger.exception("Accelerator end_training() failed during shutdown.")
+
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            try:
+                torch.distributed.destroy_process_group()
+            except Exception:
+                logger.exception("destroy_process_group() failed during shutdown.")
 
     def _build_loader(self, dataset, worker_init_fn=None):
         self.train_sampler = ResumableEpochSampler(
@@ -299,6 +373,46 @@ class Wan22Trainer:
             proprio_encoder.requires_grad_(True)
 
     @staticmethod
+    def _flatten_multicam_video(video: torch.Tensor) -> torch.Tensor:
+        if video.ndim == 4:
+            return video
+        if video.ndim != 5:
+            raise ValueError(f"Expected video shape [3,T,H,W] or [N,3,T,H,W], got {tuple(video.shape)}")
+        num_cameras, channels, num_frames, height, width = video.shape
+        return video.permute(1, 2, 3, 0, 4).reshape(channels, num_frames, height, num_cameras * width).contiguous()
+
+    @staticmethod
+    def _resize_video_for_metrics(
+        source: torch.Tensor,
+        target_hw: tuple[int, int],
+        *,
+        label: str,
+    ) -> torch.Tensor:
+        if source.ndim != 4 or source.shape[0] != 3:
+            raise ValueError(f"{label} must be [3, T, H, W], got {tuple(source.shape)}")
+
+        target_h, target_w = int(target_hw[0]), int(target_hw[1])
+        source_h, source_w = int(source.shape[-2]), int(source.shape[-1])
+        if (source_h, source_w) == (target_h, target_w):
+            return source.contiguous()
+
+        mode = "area" if source_h >= target_h and source_w >= target_w else "bilinear"
+        logger.warning(
+            "Resizing %s for metrics from %s to %s using mode=%s",
+            label,
+            (source_h, source_w),
+            (target_h, target_w),
+            mode,
+        )
+        resized = torch.nn.functional.interpolate(
+            source.permute(1, 0, 2, 3),
+            size=(target_h, target_w),
+            mode=mode,
+            align_corners=False if mode != "area" else None,
+        )
+        return resized.permute(1, 0, 2, 3).contiguous()
+
+    @staticmethod
     def _to_batched_eval_sample(sample):
         video = sample["video"]
         prompt = sample["prompt"]
@@ -310,13 +424,16 @@ class Wan22Trainer:
         if not isinstance(video, torch.Tensor):
             raise TypeError(
                 f"Expected tensor video for evaluation, got {type(video)}. "
-                "Evaluation now expects `video` with shape [3,T,H,W] or [B,3,T,H,W]."
+                "Evaluation now expects `video` with shape [3,T,H,W], [N,3,T,H,W], [B,3,T,H,W], or [B,N,3,T,H,W]."
             )
-        if video.ndim == 4:
+        if video.ndim in (4, 5):
             video = video.unsqueeze(0)
-        if video.ndim != 5:
-            raise ValueError(f"Expected video shape [3,T,H,W] or [B,3,T,H,W], got {tuple(video.shape)}")
-        num_video_frames = video.shape[2]
+        if video.ndim == 6:
+            num_video_frames = video.shape[3]
+        elif video.ndim == 5:
+            num_video_frames = video.shape[2]
+        else:
+            raise ValueError(f"Expected video shape [3,T,H,W], [N,3,T,H,W], [B,3,T,H,W], or [B,N,3,T,H,W], got {tuple(video.shape)}")
         if num_video_frames <= 1:
             raise ValueError(f"`sample['video']` must have at least 2 frames for action evaluation, got {num_video_frames}")
 
@@ -386,9 +503,11 @@ class Wan22Trainer:
         was_dit_training = model.dit.training
         model.eval()
 
-        # eval_index = (self.global_step + self.accelerator.process_index) % len(self.val_dataset)
-        rng = torch.Generator(device="cpu").manual_seed(self.global_step + self.accelerator.process_index)
-        eval_index = torch.randint(0, len(self.val_dataset), (1,), generator=rng).item()
+        if bool(self.cfg.get("eval_use_fixed_sample", True)):
+            eval_index = int(self.cfg.get("eval_fixed_index", 0)) % len(self.val_dataset)
+        else:
+            rng = torch.Generator(device="cpu").manual_seed(self.global_step + self.accelerator.process_index)
+            eval_index = torch.randint(0, len(self.val_dataset), (1,), generator=rng).item()
         sample = self._to_batched_eval_sample(self.val_dataset[eval_index])
 
         # 1. training loss
@@ -397,11 +516,15 @@ class Wan22Trainer:
             val_loss = val_loss.float().item()
         
         prompt = sample["prompt"][0]
-        video0 = sample["video"][0] # Tensor [3, T, H, W] in (-1, 1)
+        video0 = sample["video"][0]
         action = sample["action"][0] if "action" in sample and sample["action"] is not None else None
         proprio = sample["proprio"][0, 0] if "proprio" in sample and sample["proprio"] is not None else None # from [1, T, d] to [d]
-        input_image = video0[:, 0].unsqueeze(0)
-        _, num_frames, _, _ = video0.shape
+        if video0.ndim == 5:
+            input_image = video0[:, :, 0]
+            _, _, num_frames, _, _ = video0.shape
+        else:
+            input_image = video0[:, 0].unsqueeze(0)
+            _, num_frames, _, _ = video0.shape
 
         # 2. inference and video saving
         infer_kwargs = {
@@ -432,12 +555,14 @@ class Wan22Trainer:
 
         # 3. inference metrics against GT video
         pred_video_tensor = pil_frames_to_video_tensor(pred_video)
-        gt_video_tensor = ((video0.detach().float().cpu().clamp(-1.0, 1.0) + 1.0) * 0.5).contiguous()
+        gt_video_tensor = ((self._flatten_multicam_video(video0).detach().float().cpu().clamp(-1.0, 1.0) + 1.0) * 0.5).contiguous()
 
-        assert pred_video_tensor.shape == gt_video_tensor.shape, (
-            "Eval infer prediction/GT shape mismatch: "
-            f"pred={tuple(pred_video_tensor.shape)} vs gt={tuple(gt_video_tensor.shape)}"
-        )
+        if pred_video_tensor.shape != gt_video_tensor.shape:
+            gt_video_tensor = self._resize_video_for_metrics(
+                gt_video_tensor,
+                pred_video_tensor.shape[-2:],
+                label="GT video (infer)",
+            )
 
         psnr_rollout_vs_gt = video_psnr(pred=pred_video_tensor, target=gt_video_tensor)
         ssim_rollout_vs_gt = video_ssim(pred=pred_video_tensor, target=gt_video_tensor)
@@ -449,73 +574,102 @@ class Wan22Trainer:
                 raise ValueError("Eval sample must contain `proprio` for action denormalization.")
             proprio = sample["proprio"].detach().to(device="cpu", dtype=torch.float32)
             
-            processor = self.val_dataset.lerobot_dataset.processor
+            processor = None
+            if hasattr(self.val_dataset, "lerobot_dataset") and hasattr(self.val_dataset.lerobot_dataset, "processor"):
+                processor = self.val_dataset.lerobot_dataset.processor
 
-            denorm_actions = {}
-            action_meta = processor.shape_meta["action"]
-            state_meta = processor.shape_meta["state"]
-            for action_name, raw_action in (("pred", pred_action), ("gt", action)):
-                if not isinstance(raw_action, torch.Tensor):
-                    raise TypeError(f"{action_name} action must be a torch.Tensor, got {type(raw_action)}")
-                if raw_action.ndim == 2:
-                    action_btd = raw_action.unsqueeze(0)
-                elif raw_action.ndim == 3 and raw_action.shape[0] == 1:
-                    action_btd = raw_action
-                else:
-                    raise ValueError(
-                        f"{action_name} action must have shape [T, D] or [1, T, D], got {tuple(raw_action.shape)}"
-                    )
-                action_btd = action_btd.detach().to(device="cpu", dtype=torch.float32)
-
-                batch = {
-                    "action": action_btd,
-                    "state": proprio,
-                }
-                batch = processor.action_state_merger.backward(batch)
-                batch = processor.normalizer.backward(batch)
-                merged_batch = {
-                    "action": {meta["key"]: batch["action"][meta["key"]].squeeze(0) for meta in action_meta},
-                    "state": {meta["key"]: batch["state"][meta["key"]].squeeze(0) for meta in state_meta},
-                }
-                merged_batch = processor.action_state_merger.forward(merged_batch)
-                denorm_action = merged_batch["action"].unsqueeze(0)
-                if denorm_action.ndim != 3 or denorm_action.shape[0] != 1:
-                    raise ValueError(
-                        f"Denormalized {action_name} action must have shape [1, T, D], got {tuple(denorm_action.shape)}"
-                    )
-                denorm_actions[action_name] = denorm_action
-
-            pred_action_denorm = denorm_actions["pred"]
-            gt_action_denorm = denorm_actions["gt"]
-
-            if pred_action_denorm.shape != gt_action_denorm.shape:
-                raise ValueError(
-                    "Predicted action/GT action shape mismatch after denormalization: "
-                    f"pred={tuple(pred_action_denorm.shape)} vs gt={tuple(gt_action_denorm.shape)}"
+            if processor is None:
+                logger.warning(
+                    "Skipping action eval metrics because dataset %s does not expose `lerobot_dataset.processor`.",
+                    type(self.val_dataset).__name__,
                 )
-            action_diff = pred_action_denorm - gt_action_denorm
-            action_l1 = action_diff.abs().mean().item()
-            action_l2 = action_diff.pow(2).mean().item()
+            else:
+                denorm_actions = {}
+                action_meta = processor.shape_meta["action"]
+                state_meta = processor.shape_meta["state"]
+                for action_name, raw_action in (("pred", pred_action), ("gt", action)):
+                    if not isinstance(raw_action, torch.Tensor):
+                        raise TypeError(f"{action_name} action must be a torch.Tensor, got {type(raw_action)}")
+                    if raw_action.ndim == 2:
+                        action_btd = raw_action.unsqueeze(0)
+                    elif raw_action.ndim == 3 and raw_action.shape[0] == 1:
+                        action_btd = raw_action
+                    else:
+                        raise ValueError(
+                            f"{action_name} action must have shape [T, D] or [1, T, D], got {tuple(raw_action.shape)}"
+                        )
+                    action_btd = action_btd.detach().to(device="cpu", dtype=torch.float32)
+
+                    batch = {
+                        "action": action_btd,
+                        "state": proprio,
+                    }
+                    batch = processor.action_state_merger.backward(batch)
+                    batch = processor.normalizer.backward(batch)
+                    merged_batch = {
+                        "action": {meta["key"]: batch["action"][meta["key"]].squeeze(0) for meta in action_meta},
+                        "state": {meta["key"]: batch["state"][meta["key"]].squeeze(0) for meta in state_meta},
+                    }
+                    merged_batch = processor.action_state_merger.forward(merged_batch)
+                    denorm_action = merged_batch["action"].unsqueeze(0)
+                    if denorm_action.ndim != 3 or denorm_action.shape[0] != 1:
+                        raise ValueError(
+                            f"Denormalized {action_name} action must have shape [1, T, D], got {tuple(denorm_action.shape)}"
+                        )
+                    denorm_actions[action_name] = denorm_action
+
+                pred_action_denorm = denorm_actions["pred"]
+                gt_action_denorm = denorm_actions["gt"]
+
+                if pred_action_denorm.shape != gt_action_denorm.shape:
+                    raise ValueError(
+                        "Predicted action/GT action shape mismatch after denormalization: "
+                        f"pred={tuple(pred_action_denorm.shape)} vs gt={tuple(gt_action_denorm.shape)}"
+                    )
+                action_diff = pred_action_denorm - gt_action_denorm
+                action_l1 = action_diff.abs().mean().item()
+                action_l2 = action_diff.pow(2).mean().item()
 
         # 4. VAE reconstruction metrics against GT video
         gt_video_batch = video0.unsqueeze(0).to(device=model.device, dtype=model.torch_dtype)
         vae_latents = model._encode_video_latents(gt_video_batch, tiled=False)
-        vae_recon_video = model._decode_latents(vae_latents, tiled=False)
+        vae_recon_video = model._decode_latents(
+            vae_latents,
+            tiled=False,
+            num_cameras=video0.shape[0] if video0.ndim == 5 else 1,
+        )
         vae_video_tensor = pil_frames_to_video_tensor(vae_recon_video)
 
-        assert vae_video_tensor.shape == gt_video_tensor.shape, (
-            "Eval VAE reconstruction/GT shape mismatch: "
-            f"vae={tuple(vae_video_tensor.shape)} vs gt={tuple(gt_video_tensor.shape)}"
-        )
+        if vae_video_tensor.shape != gt_video_tensor.shape:
+            gt_video_tensor = self._resize_video_for_metrics(
+                gt_video_tensor,
+                vae_video_tensor.shape[-2:],
+                label="GT video (vae)",
+            )
 
         psnr_decode_vs_gt = video_psnr(pred=vae_video_tensor, target=gt_video_tensor)
         ssim_decode_vs_gt = video_ssim(pred=vae_video_tensor, target=gt_video_tensor)
 
-        psnr_rollout_vs_decode = video_psnr(pred=pred_video_tensor, target=vae_video_tensor)
-        ssim_rollout_vs_decode = video_ssim(pred=pred_video_tensor, target=vae_video_tensor)
+        vae_for_rollout_metrics = vae_video_tensor
+        gt_for_preview = gt_video_tensor
+        if pred_video_tensor.shape != vae_for_rollout_metrics.shape:
+            vae_for_rollout_metrics = self._resize_video_for_metrics(
+                vae_for_rollout_metrics,
+                pred_video_tensor.shape[-2:],
+                label="VAE video (rollout metrics)",
+            )
+        if pred_video_tensor.shape != gt_for_preview.shape:
+            gt_for_preview = self._resize_video_for_metrics(
+                gt_for_preview,
+                pred_video_tensor.shape[-2:],
+                label="GT video (preview)",
+            )
+
+        psnr_rollout_vs_decode = video_psnr(pred=pred_video_tensor, target=vae_for_rollout_metrics)
+        ssim_rollout_vs_decode = video_ssim(pred=pred_video_tensor, target=vae_for_rollout_metrics)
 
         stitched_video_tensor = torch.cat(
-            [pred_video_tensor, vae_video_tensor, gt_video_tensor],
+            [pred_video_tensor, vae_for_rollout_metrics, gt_for_preview],
             dim=2,
         ).contiguous()
         stitched_frames = []
@@ -528,6 +682,21 @@ class Wan22Trainer:
             f"step_{self.global_step:06d}_rank_{self.accelerator.process_index:03d}.mp4",
         )
         save_mp4(stitched_frames, video_path, fps=8)
+
+        if (
+            self.accelerator.is_main_process
+            and self.tb_writer is not None
+            and self.tb_visualize_every > 0
+            and self.global_step % self.tb_visualize_every == 0
+        ):
+            preview_frame = self._annotate_preview_frame(
+                stitched_frames[0],
+                labels=["pred", "vae", "gt"],
+            )
+            self._tensorboard_log_visualization(
+                pil_frames_to_video_tensor([preview_frame])[:, 0],
+                tag="eval/rollout_preview",
+            )
 
         local_metrics = torch.tensor(
             [
@@ -553,6 +722,7 @@ class Wan22Trainer:
             self._set_dit_only_train_mode()
 
         result = {
+            "eval_index": int(eval_index),
             "val_loss": float(mean_metrics[0].item()),
             "psnr_rg": float(mean_metrics[1].item()),
             "ssim_rg": float(mean_metrics[2].item()),
@@ -659,137 +829,146 @@ class Wan22Trainer:
         data_iter = iter(self.train_loader)
         self.run_start_step = self.global_step
         self.run_start_time = time.perf_counter()
+        try:
+            while self.global_step < self.max_steps:
+                try:
+                    sample = next(data_iter)
+                    self.batch_in_epoch += 1
+                except StopIteration:
+                    self.epoch += 1
+                    self.batch_in_epoch = 0
+                    self.train_sampler.clear_resume_batch_offset()
+                    data_iter = iter(self.train_loader)
+                    continue
 
-        while self.global_step < self.max_steps:
-            try:
-                sample = next(data_iter)
-                self.batch_in_epoch += 1
-            except StopIteration:
-                self.epoch += 1
-                self.batch_in_epoch = 0
-                self.train_sampler.clear_resume_batch_offset()
-                data_iter = iter(self.train_loader)
-                continue
+                with self.accelerator.accumulate(self.model):
+                    train_model = self.model if hasattr(self.model, "training_loss") else self.accelerator.unwrap_model(self.model)
 
-            with self.accelerator.accumulate(self.model):
-                train_model = self.model if hasattr(self.model, "training_loss") else self.accelerator.unwrap_model(self.model)
+                    with self.accelerator.autocast():
+                        loss, loss_dict = train_model.training_loss(sample)
+                    self.accelerator.backward(loss)
 
-                with self.accelerator.autocast():
-                    loss, loss_dict = train_model.training_loss(sample)
-                self.accelerator.backward(loss)
-
-                if self.accelerator.sync_gradients:
-                    grad_norm = self.accelerator.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
-                    self.optimizer.step()
-                    if not self.accelerator.optimizer_step_was_skipped:
-                        self.scheduler.step()
-                    self.optimizer.zero_grad(set_to_none=True)
-                    self.global_step += 1
-                    global_loss = float(
-                        self.accelerator.gather(loss.detach().float().reshape(1)).mean().item()
-                    )
-                    global_loss_metrics = {}
-                    for key, value in loss_dict.items():
-                        metric_tensor = torch.tensor(float(value), device=loss.device, dtype=torch.float32).reshape(1)
-                        global_loss_metrics[key] = float(
-                            self.accelerator.gather(metric_tensor).mean().item()
+                    if self.accelerator.sync_gradients:
+                        grad_norm = self.accelerator.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
+                        self.optimizer.step()
+                        if not self.accelerator.optimizer_step_was_skipped:
+                            self.scheduler.step()
+                        self.optimizer.zero_grad(set_to_none=True)
+                        self.global_step += 1
+                        global_loss = float(
+                            self.accelerator.gather(loss.detach().float().reshape(1)).mean().item()
                         )
-                    grad_norm_tensor = torch.as_tensor(grad_norm, device=loss.device, dtype=torch.float32)
-                    global_grad_norm = float(self.accelerator.gather(grad_norm_tensor).mean().item())
-
-                    current_lr = float(self.optimizer.param_groups[0]["lr"])
-
-                    if self.log_every > 0 and self.global_step % self.log_every == 0 and self.accelerator.is_main_process:
-                        eta_str, steps_per_sec = self._estimate_eta()
-                        description = "[train] epoch=%d step=%d/%d loss=%.4f " % (
-                            self.epoch,
-                            self.global_step,
-                            self.max_steps,
-                            global_loss,
-                        )
-                        if global_loss_metrics:
-                            detail_str = " ".join([f"{k}={v:.4f}" for k, v in sorted(global_loss_metrics.items())])
-                            description += detail_str + " "
-                        description += "lr=%.2e speed=%.2f step/s, %.2f samples/s eta=%s" % (
-                            current_lr,
-                            steps_per_sec,
-                            steps_per_sec * self.batch_size * self.accelerator.num_processes,
-                            eta_str,
-                        )
-                        logger.info(description)
-
-                        wandb_payload = {
-                            "train/loss": global_loss,
-                            "train/grad_norm": global_grad_norm,
-                            "train/lr": current_lr,
-                            "performance/steps_per_sec": steps_per_sec,
-                            "performance/samples_per_sec": steps_per_sec * self.batch_size * self.accelerator.num_processes,
-                        }
-                        for key, value in global_loss_metrics.items():
-                            wandb_payload[f"train/{key}"] = value
-                        self._wandb_log(wandb_payload)
-
-                    if (
-                        self.eval_every > 0
-                        and self.val_dataset is not None
-                        and self.global_step % self.eval_every == 0
-                    ):
-                        metrics = self.evaluate()
-                        self.accelerator.wait_for_everyone()
-                        if metrics is not None and self.accelerator.is_main_process:
-                            description = "[eval] step=%d val_loss=%.4f infer_psnr=%.4f infer_ssim=%.4f" % (
-                                self.global_step,
-                                metrics["val_loss"],
-                                metrics["psnr_rd"],
-                                metrics["ssim_rd"],
+                        global_loss_metrics = {}
+                        for key, value in loss_dict.items():
+                            metric_tensor = torch.tensor(float(value), device=loss.device, dtype=torch.float32).reshape(1)
+                            global_loss_metrics[key] = float(
+                                self.accelerator.gather(metric_tensor).mean().item()
                             )
-                            if "action_l2" in metrics:
-                                description += " action_l2=%.4f" % metrics["action_l2"]
-                            if "action_l1" in metrics:
-                                description += " action_l1=%.4f" % metrics["action_l1"]
+                        grad_norm_tensor = torch.as_tensor(grad_norm, device=loss.device, dtype=torch.float32)
+                        global_grad_norm = float(self.accelerator.gather(grad_norm_tensor).mean().item())
+
+                        current_lr = float(self.optimizer.param_groups[0]["lr"])
+
+                        if self.log_every > 0 and self.global_step % self.log_every == 0 and self.accelerator.is_main_process:
+                            eta_str, steps_per_sec = self._estimate_eta()
+                            description = "[train] epoch=%d step=%d/%d loss=%.4f " % (
+                                self.epoch,
+                                self.global_step,
+                                self.max_steps,
+                                global_loss,
+                            )
+                            if global_loss_metrics:
+                                detail_str = " ".join([f"{k}={v:.4f}" for k, v in sorted(global_loss_metrics.items())])
+                                description += detail_str + " "
+                            description += "lr=%.2e speed=%.2f step/s, %.2f samples/s eta=%s" % (
+                                current_lr,
+                                steps_per_sec,
+                                steps_per_sec * self.batch_size * self.accelerator.num_processes,
+                                eta_str,
+                            )
                             logger.info(description)
-                            eval_payload = {
-                                "eval/val_loss": float(metrics["val_loss"]),
-                                "eval/psnr_rg": float(metrics["psnr_rg"]),
-                                "eval/ssim_rg": float(metrics["ssim_rg"]),
-                                "eval/psnr_rd": float(metrics["psnr_rd"]),
-                                "eval/ssim_rd": float(metrics["ssim_rd"]),
-                                "eval/psnr_dg": float(metrics["psnr_dg"]),
-                                "eval/ssim_dg": float(metrics["ssim_dg"]),
+
+                            train_payload = {
+                                "train/loss": global_loss,
+                                "train/grad_norm": global_grad_norm,
+                                "train/lr": current_lr,
+                                "performance/steps_per_sec": steps_per_sec,
+                                "performance/samples_per_sec": steps_per_sec * self.batch_size * self.accelerator.num_processes,
                             }
-                            if "action_l2" in metrics:
-                                eval_payload["eval/action_l2"] = float(metrics["action_l2"])
-                            if "action_l1" in metrics:
-                                eval_payload["eval/action_l1"] = float(metrics["action_l1"])
-                            self._wandb_log(eval_payload)
+                            for key, value in global_loss_metrics.items():
+                                train_payload[f"train/{key}"] = value
+                            self._wandb_log(train_payload)
+                            self._tensorboard_log(train_payload)
 
-                    if self.save_every > 0 and self.global_step % self.save_every == 0:
-                        ckpt_info = self.save_checkpoint()
-                        if self.accelerator.is_main_process:
-                            logger.info(
-                                "[ckpt] step=%d weights=%s state=%s",
-                                self.global_step,
-                                ckpt_info["weights_path"],
-                                ckpt_info["state_path"],
-                            )
+                        should_run_eval = False
+                        if self.val_dataset is not None:
+                            if self.eval_every > 0 and self.global_step % self.eval_every == 0:
+                                should_run_eval = True
+                            if self.tb_visualize_every > 0 and self.global_step % self.tb_visualize_every == 0:
+                                should_run_eval = True
 
-                    if self.global_step >= self.max_steps:
-                        ckpt_info = self.save_checkpoint()
-                        if self.accelerator.is_main_process:
-                            logger.info(
-                                "[done] max_steps reached step=%d weights=%s state=%s",
-                                self.global_step,
-                                ckpt_info["weights_path"],
-                                ckpt_info["state_path"],
-                            )
-                        return
+                        if should_run_eval:
+                            metrics = self.evaluate()
+                            self.accelerator.wait_for_everyone()
+                            if metrics is not None and self.accelerator.is_main_process:
+                                description = "[eval] step=%d val_loss=%.4f infer_psnr=%.4f infer_ssim=%.4f" % (
+                                    self.global_step,
+                                    metrics["val_loss"],
+                                    metrics["psnr_rd"],
+                                    metrics["ssim_rd"],
+                                )
+                                if "action_l2" in metrics:
+                                    description += " action_l2=%.4f" % metrics["action_l2"]
+                                if "action_l1" in metrics:
+                                    description += " action_l1=%.4f" % metrics["action_l1"]
+                                logger.info(description)
+                                eval_payload = {
+                                    "eval/val_loss": float(metrics["val_loss"]),
+                                    "eval/psnr_rg": float(metrics["psnr_rg"]),
+                                    "eval/ssim_rg": float(metrics["ssim_rg"]),
+                                    "eval/psnr_rd": float(metrics["psnr_rd"]),
+                                    "eval/ssim_rd": float(metrics["ssim_rd"]),
+                                    "eval/psnr_dg": float(metrics["psnr_dg"]),
+                                    "eval/ssim_dg": float(metrics["ssim_dg"]),
+                                }
+                                if "action_l2" in metrics:
+                                    eval_payload["eval/action_l2"] = float(metrics["action_l2"])
+                                if "action_l1" in metrics:
+                                    eval_payload["eval/action_l1"] = float(metrics["action_l1"])
+                                self._wandb_log(eval_payload)
+                                self._tensorboard_log(eval_payload)
 
-        ckpt_info = self.save_checkpoint()
-        if self.accelerator.is_main_process:
-            logger.info(
-                "[done] training finished step=%d weights=%s state=%s",
-                self.global_step,
-                ckpt_info["weights_path"],
-                ckpt_info["state_path"],
-            )
+                        if self.save_every > 0 and self.global_step % self.save_every == 0:
+                            ckpt_info = self.save_checkpoint()
+                            if self.accelerator.is_main_process:
+                                logger.info(
+                                    "[ckpt] step=%d weights=%s state=%s",
+                                    self.global_step,
+                                    ckpt_info["weights_path"],
+                                    ckpt_info["state_path"],
+                                )
+
+                        if self.global_step >= self.max_steps:
+                            ckpt_info = self.save_checkpoint()
+                            if self.accelerator.is_main_process:
+                                logger.info(
+                                    "[done] max_steps reached step=%d weights=%s state=%s",
+                                    self.global_step,
+                                    ckpt_info["weights_path"],
+                                    ckpt_info["state_path"],
+                                )
+                            return
+
+            ckpt_info = self.save_checkpoint()
+            if self.accelerator.is_main_process:
+                logger.info(
+                    "[done] training finished step=%d weights=%s state=%s",
+                    self.global_step,
+                    ckpt_info["weights_path"],
+                    ckpt_info["state_path"],
+                )
+        finally:
+            self._finish_tensorboard()
+            self._finish_wandb()
+            self._shutdown_distributed()
         

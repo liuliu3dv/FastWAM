@@ -17,7 +17,7 @@ class RAEVideoAutoencoder(nn.Module):
         self,
         repo_path: str,
         encoder_cls: str = "Dinov2withNorm",
-        encoder_config_path: str = "facebook/dinov2-base",
+        encoder_config_path: str = "facebook/dinov2-with-registers-base",
         encoder_input_size: int = 224,
         encoder_params: dict[str, Any] | None = None,
         decoder_config_path: str = "vit_mae-base",
@@ -27,6 +27,7 @@ class RAEVideoAutoencoder(nn.Module):
         reshape_to_2d: bool = True,
         normalization_stat_path: str | None = None,
         eps: float = 1e-5,
+        compute_dtype: torch.dtype = torch.float32,
     ):
         super().__init__()
         self.repo_path = str(Path(repo_path).expanduser())
@@ -43,12 +44,16 @@ class RAEVideoAutoencoder(nn.Module):
         decoder_config_path = self._resolve_repo_path(decoder_config_path)
         pretrained_decoder_path = self._resolve_repo_path(pretrained_decoder_path)
         normalization_stat_path = self._resolve_repo_path(normalization_stat_path)
+        resolved_encoder_params = dict(encoder_params or {})
+        for key in ("dinov2_path", "encoder_config_path", "pretrained_decoder_path", "normalization_stat_path"):
+            if key in resolved_encoder_params:
+                resolved_encoder_params[key] = self._resolve_repo_path(resolved_encoder_params[key])
 
         self.model = RAE(
             encoder_cls=encoder_cls,
             encoder_config_path=encoder_config_path,
             encoder_input_size=int(encoder_input_size),
-            encoder_params=dict(encoder_params or {}),
+            encoder_params=resolved_encoder_params,
             decoder_config_path=decoder_config_path,
             decoder_patch_size=int(decoder_patch_size),
             pretrained_decoder_path=pretrained_decoder_path,
@@ -56,30 +61,54 @@ class RAEVideoAutoencoder(nn.Module):
             reshape_to_2d=bool(reshape_to_2d),
             normalization_stat_path=normalization_stat_path,
             eps=float(eps),
-        ).eval()
+        ).eval().to(dtype=compute_dtype)
+        self.compute_dtype = compute_dtype
+        self.output_dtype = compute_dtype
         self.z_dim = int(self.model.latent_dim)
         # Keep compatibility with existing Wan VAE call sites that reach into `vae.model.z_dim`.
         self.model.z_dim = self.z_dim
         self.temporal_downsample_factor = 1
-        latent_hw = int(math.isqrt(int(self.model.base_patches)))
-        if latent_hw * latent_hw != int(self.model.base_patches):
-            raise ValueError(f"RAE base_patches must form a square grid, got {self.model.base_patches}")
-        if int(self.model.encoder_input_size) % latent_hw != 0:
-            raise ValueError(
-                f"Cannot derive integer upsampling factor from encoder_input_size={self.model.encoder_input_size} "
-                f"and latent grid={latent_hw}."
-            )
-        self.upsampling_factor = int(self.model.encoder_input_size) // latent_hw
+        self.upsampling_factor = int(getattr(self.model, "decoder_patch_size", self.model.encoder_patch_size))
+
+    def to(self, *args, **kwargs):
+        device, dtype, non_blocking, convert_to_format = torch._C._nn._parse_to(*args, **kwargs)
+        if convert_to_format is not None:
+            raise ValueError("`memory_format` is not supported for RAEVideoAutoencoder.to().")
+
+        super().to(device=device, non_blocking=non_blocking)
+        self.model.to(device=device, dtype=self.compute_dtype, non_blocking=non_blocking)
+        if dtype is not None:
+            self.output_dtype = dtype
+        return self
 
     def _resolve_repo_path(self, value: str | None) -> str | None:
         if value is None:
             return None
         path = Path(value)
+
+        def _candidates(raw: str) -> list[Path]:
+            variants = [raw]
+            replacements = [
+                ("dinov2-with-registers-base", "dinov2-base"),
+                ("dinov2_with_registers-base", "dinov2-base"),
+                ("facebook_dinov2-with-registers-base", "facebook_dinov2-base"),
+                ("facebook_dinov2_with_registers-base", "facebook_dinov2-base"),
+            ]
+            for src, dst in replacements:
+                if src in raw:
+                    variants.append(raw.replace(src, dst))
+            return [Path(v) for v in dict.fromkeys(variants)]
+
         if path.is_absolute():
+            for candidate in _candidates(str(path)):
+                if candidate.exists():
+                    return str(candidate)
             return str(path)
-        candidate = self.repo_root / path
-        if candidate.exists():
-            return str(candidate)
+
+        for candidate_rel in _candidates(value):
+            candidate = self.repo_root / candidate_rel
+            if candidate.exists():
+                return str(candidate)
         snapshot = self._resolve_hf_snapshot(value)
         if snapshot is not None:
             return snapshot
@@ -130,6 +159,16 @@ class RAEVideoAutoencoder(nn.Module):
             return video
         raise ValueError(f"`video` must be 4D [C,T,H,W] or 5D [B,C,T,H,W], got {tuple(video.shape)}")
 
+    @staticmethod
+    def _wan_to_rae_pixels(video: torch.Tensor) -> torch.Tensor:
+        # Wan-side callers use [-1, 1], while original RAE expects image pixels in [0, 1].
+        return ((video + 1.0) * 0.5).clamp(0.0, 1.0)
+
+    @staticmethod
+    def _rae_to_wan_pixels(video: torch.Tensor) -> torch.Tensor:
+        # Convert RAE decoder outputs back to the Wan VAE contract.
+        return (video * 2.0 - 1.0).clamp(-1.0, 1.0)
+
     @torch.no_grad()
     def encode(
         self,
@@ -140,21 +179,27 @@ class RAEVideoAutoencoder(nn.Module):
         tile_stride=(18, 16),
     ) -> torch.Tensor | list[torch.Tensor]:
         del tiled, tile_size, tile_stride
-        target_dtype = next(self.model.parameters()).dtype
+        compute_dtype = self.compute_dtype
+        output_dtype = self.output_dtype
         if isinstance(videos, list):
             outputs: list[torch.Tensor] = []
             for video in videos:
-                video_5d = self._normalize_single_video_tensor(video).to(device=device, dtype=target_dtype)
+                video_5d = self._normalize_single_video_tensor(video).to(device=device, dtype=compute_dtype)
+                video_5d = self._wan_to_rae_pixels(video_5d)
                 frames, batch_size, num_frames = self._flatten_video(video_5d)
                 latents = self.model.encode(frames)
-                restored = self._restore_video(latents, batch_size, num_frames)
+                restored = self._restore_video(latents, batch_size, num_frames).to(
+                    device=device,
+                    dtype=output_dtype,
+                )
                 outputs.append(restored[0] if batch_size == 1 else restored)
             return outputs
 
-        video = videos.to(device=device, dtype=target_dtype)
+        video = videos.to(device=device, dtype=compute_dtype)
+        video = self._wan_to_rae_pixels(video)
         frames, batch_size, num_frames = self._flatten_video(video)
         latents = self.model.encode(frames)
-        return self._restore_video(latents, batch_size, num_frames)
+        return self._restore_video(latents, batch_size, num_frames).to(device=device, dtype=output_dtype)
 
     @torch.no_grad()
     def decode(
@@ -166,7 +211,11 @@ class RAEVideoAutoencoder(nn.Module):
         tile_stride=(18, 16),
     ) -> torch.Tensor:
         del tiled, tile_size, tile_stride
-        latents = hidden_states.to(device=device, dtype=next(self.model.parameters()).dtype)
+        compute_dtype = self.compute_dtype
+        output_dtype = self.output_dtype
+        latents = hidden_states.to(device=device, dtype=compute_dtype)
         frames, batch_size, num_frames = self._flatten_video(latents)
         decoded = self.model.decode(frames)
-        return self._restore_video(decoded, batch_size, num_frames)
+        restored = self._restore_video(decoded, batch_size, num_frames)
+        restored = self._rae_to_wan_pixels(restored)
+        return restored.to(device=device, dtype=output_dtype)

@@ -13,16 +13,16 @@ autoencoder_type: rae
 autoencoder_config:
   repo_path: ${oc.env:FASTWAM_RAE_REPO,/home/users/nemo.liu-labs/code/WA/RAE}
   encoder_cls: Dinov2withNorm
-  encoder_config_path: facebook/dinov2-base
+  encoder_config_path: ${oc.env:FASTWAM_RAE_DINOV2_PATH,models/weights/facebook_dinov2-with-registers-base}
   encoder_input_size: 224
   encoder_params:
-    dinov2_path: facebook/dinov2-base
+    dinov2_path: ${oc.env:FASTWAM_RAE_DINOV2_PATH,models/weights/facebook_dinov2-with-registers-base}
   decoder_config_path: configs/decoder/ViTXL
   decoder_patch_size: 16
-  pretrained_decoder_path: null
+  pretrained_decoder_path: ${oc.env:FASTWAM_RAE_MODEL_ROOT,${oc.env:FASTWAM_RAE_REPO,/home/users/nemo.liu-labs/code/WA/RAE}}/models/decoders/dinov2/wReg_base/ViTXL_n08/model.pt
   noise_tau: 0.0
   reshape_to_2d: true
-  normalization_stat_path: null
+  normalization_stat_path: ${oc.env:FASTWAM_RAE_MODEL_ROOT,${oc.env:FASTWAM_RAE_REPO,/home/users/nemo.liu-labs/code/WA/RAE}}/models/stats/dinov2/wReg_base/imagenet1k/stat.pt
   eps: 1.0e-05
 
 video_dit_config:

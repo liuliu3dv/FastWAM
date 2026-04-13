@@ -33,6 +33,8 @@ class BaseLerobotDataset(torch.utils.data.Dataset):
 
         # sampling
         global_sample_stride: int = 1,
+        max_episodes_per_dataset: Optional[int] = None,
+        max_samples: Optional[int] = None,
     ):
         assert len(dataset_dirs) > 0, "At least one dataset directory is required"
         assert past_action_size == 0
@@ -88,7 +90,10 @@ class BaseLerobotDataset(torch.utils.data.Dataset):
         episodes = {}
         if val_set_proportion < 1e-6:
             for meta in metas:
-                episodes.update({meta.repo_id: list(range(meta.total_episodes))})
+                selected_episodes = list(range(meta.total_episodes))
+                if max_episodes_per_dataset is not None:
+                    selected_episodes = selected_episodes[:max_episodes_per_dataset]
+                episodes.update({meta.repo_id: selected_episodes})
         else:
             for meta in metas:
                 split_idx = int(meta.total_episodes * (1 - val_set_proportion))
@@ -97,9 +102,12 @@ class BaseLerobotDataset(torch.utils.data.Dataset):
                 rng = np.random.default_rng(seed)
                 rng.shuffle(episode_indices)
                 if self.is_training_set:
-                    episodes.update({meta.repo_id: [episode_indices[i] for i in range(split_idx)]})
+                    selected_episodes = [episode_indices[i] for i in range(split_idx)]
                 else:
-                    episodes.update({meta.repo_id: [episode_indices[i] for i in range(split_idx, meta.total_episodes)]})
+                    selected_episodes = [episode_indices[i] for i in range(split_idx, meta.total_episodes)]
+                if max_episodes_per_dataset is not None:
+                    selected_episodes = selected_episodes[:max_episodes_per_dataset]
+                episodes.update({meta.repo_id: selected_episodes})
 
         self.multi_dataset = MultiLeRobotDataset(
             dataset_dirs=self.dataset_dirs,
@@ -122,6 +130,8 @@ class BaseLerobotDataset(torch.utils.data.Dataset):
             "from": torch.cat([dataset["from"] for dataset in episode_data_index]),
             "to": torch.cat([dataset["to"] for dataset in episode_data_index]),
         }
+        total_frames = int(self.multi_dataset.num_frames)
+        self.max_samples = total_frames if max_samples is None else min(int(max_samples), total_frames)
 
     def _get_action(self, meta, lerobot_sample) -> torch.Tensor:
         key, lerobot_key, raw_shape = meta["key"], meta["lerobot_key"], meta["raw_shape"]
@@ -171,7 +181,7 @@ class BaseLerobotDataset(torch.utils.data.Dataset):
         self.multi_dataset.set_during_training(flag)
 
     def __len__(self):
-        return self.multi_dataset.num_frames
+        return self.max_samples
 
     def _get_additional_data(self, sample, lerobot_sample):
         return sample

@@ -49,9 +49,21 @@ def collect_worker_overrides() -> list[str]:
     return [ov for ov in hydra_overrides if not _is_blocked_override(ov)]
 
 
+def _resolve_worker_choice(choice_name: str, *, required: bool = True) -> str | None:
+    choice = HydraConfig.get().runtime.choices.get(choice_name)
+    if choice is None or str(choice).strip() == "":
+        if required:
+            raise ValueError(
+                f"Hydra {choice_name} choice is empty. Please pass {choice_name}=... "
+                "(e.g., task=world_action_model_forward_224)."
+            )
+        return None
+    return str(choice)
+
+
 def _resolve_worker_task_choice() -> str:
-    task_choice = HydraConfig.get().runtime.choices.get("task")
-    if task_choice is None or str(task_choice).strip() == "":
+    task_choice = _resolve_worker_choice("task", required=True)
+    if task_choice is None:
         raise ValueError(
             "Hydra task choice is empty. Please pass task=... (e.g., task=world_action_model_forward_224)."
         )
@@ -62,6 +74,7 @@ def run_evaluation(
     *,
     task_file: Path,
     task_choice: str,
+    model_choice: str | None,
     ckpt: str,
     num_gpus: int,
     num_trials: int,
@@ -75,7 +88,10 @@ def run_evaluation(
 
     root_dir = os.getcwd()
     output_dir.mkdir(parents=True, exist_ok=True)
-    extra_args = shlex.join(extra_overrides) if extra_overrides else ""
+    worker_overrides = list(extra_overrides)
+    if model_choice is not None and not any(ov.split("=", 1)[0].lstrip("+~") == "model" for ov in worker_overrides):
+        worker_overrides.append(f"model={model_choice}")
+    extra_args = shlex.join(worker_overrides) if worker_overrides else ""
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
 
     env = os.environ.copy()
@@ -96,6 +112,8 @@ def run_evaluation(
 
     print("\nStarting evaluation (Hydra manager)...")
     print(f"task: {task_choice}")
+    if model_choice is not None:
+        print(f"model: {model_choice}")
     print(f"Checkpoint: {ckpt}")
     print(f"Number of GPUs: {num_gpus}")
     print(f"Trials per task: {num_trials}")
@@ -129,6 +147,7 @@ def main(cfg: DictConfig):
         raise ValueError("EVALUATION.output_dir must not be None.")
 
     task_choice = _resolve_worker_task_choice()
+    model_choice = _resolve_worker_choice("model", required=False)
     manager = cfg.MULTIRUN
 
     output_dir = Path(os.path.expanduser(os.path.expandvars(str(cfg.EVALUATION.output_dir))))
@@ -150,6 +169,7 @@ def main(cfg: DictConfig):
     run_evaluation(
         task_file=task_file,
         task_choice=task_choice,
+        model_choice=model_choice,
         ckpt=str(cfg.ckpt),
         num_gpus=int(manager.num_gpus),
         num_trials=int(cfg.EVALUATION.num_trials),

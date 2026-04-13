@@ -90,6 +90,8 @@ def create_fastwam(
     redirect_common_files: bool = True,
     autoencoder_type: str = "wan_vae",
     autoencoder_config=None,
+    video_dit_rae_init_path: str | None = None,
+    video_dit_init_policy: str | None = None,
     model_dtype: torch.dtype = torch.bfloat16,
     device: str = "cuda",
 ):
@@ -158,6 +160,8 @@ def create_fastwam(
         mot_checkpoint_mixed_attn=bool(mot_checkpoint_mixed_attn),
         autoencoder_type=str(autoencoder_type),
         autoencoder_config=autoencoder_config,
+        video_dit_rae_init_path=video_dit_rae_init_path,
+        video_dit_init_policy=video_dit_init_policy,
         video_train_shift=float(video_scheduler.get("train_shift", 5.0)),
         video_infer_shift=float(video_scheduler.get("infer_shift", 5.0)),
         video_num_train_timesteps=int(video_scheduler.get("num_train_timesteps", 1000)),
@@ -381,9 +385,19 @@ def _resolve_train_device() -> str:
     if not torch.cuda.is_available():
         return "cpu"
     device_count = torch.cuda.device_count()
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if world_size > device_count:
+        raise RuntimeError(
+            "Distributed training requested more processes than visible CUDA devices: "
+            f"WORLD_SIZE={world_size}, LOCAL_RANK={local_rank}, device_count={device_count}, "
+            f"CUDA_VISIBLE_DEVICES={cuda_visible_devices!r}. "
+            "This would place multiple ranks on the same GPU. "
+            "Reduce `--num_processes`/`nproc_per_node` or expose more GPUs."
+        )
     if device_count <= 1:
         return "cuda:0"
-    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     if local_rank < 0 or local_rank >= device_count:
         return "cuda:0"
     return f"cuda:{local_rank}"

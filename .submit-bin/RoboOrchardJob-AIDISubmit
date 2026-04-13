@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+exec /home/users/nemo.liu/anaconda3/envs/roboverse310/bin/python \
+  -m robo_orchard_jobs.job_submit.aidi.submit_cli \
+  "$@"

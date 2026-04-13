@@ -9,6 +9,7 @@ NUM_MACHINES="${NNODES:-1}"
 MACHINE_RANK="${NODE_RANK:-0}"
 MAIN_PROCESS_IP="${MASTER_ADDR:-127.0.0.1}"
 MAIN_PROCESS_PORT="${MASTER_PORT:-29500}"
+ACCELERATE_CONFIG="${FASTWAM_ACCELERATE_CONFIG:-scripts/accelerate_configs/accelerate_zero1_ds.yaml}"
 
 is_integer() {
   [[ "${1}" =~ ^[0-9]+$ ]]
@@ -108,9 +109,9 @@ fi
 echo "[launch] nproc_per_node=${NPROC_PER_NODE} num_machines=${NUM_MACHINES} machine_rank=${MACHINE_RANK} run_id=${RUN_ID}"
 
 accelerate launch \
-  --config_file scripts/accelerate_configs/accelerate_zero1_ds.yaml \
+  --config_file "${ACCELERATE_CONFIG}" \
   --num_processes "${NPROC_PER_NODE}" \
   scripts/train.py \
-  "output_dir=./runs/${TASK_BASENAME}/${RUN_ID}" \
+  "output_dir=/job_data/runs/${TASK_BASENAME}/${RUN_ID}" \
   "wandb.name=${TASK_BASENAME}" \
   "${EXTRA_ARGS[@]}"

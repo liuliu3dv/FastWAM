@@ -19,6 +19,7 @@ class DebugSmokeDataset(torch.utils.data.Dataset):
         context_len: int = 4,
         text_dim: int = 4096,
         processor=None,
+        **_: object,
     ):
         self.length = int(length)
         self.num_frames = int(num_frames)

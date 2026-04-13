@@ -27,13 +27,15 @@ train:
         shape: 8 # after transform
   num_frames: 33
   global_sample_stride: 1
+  max_episodes_per_dataset: null
+  max_samples: null
   action_video_freq_ratio: 4 # 32 action, 9 video frames
-  video_size: [224, 448] # final resize video
+  video_size: [224, 224] # per-camera final resize video
   camera_key: null
   val_set_proportion: 0.0
   is_training_set: true
   skip_padding_as_possible: false
-  concat_multi_camera: "horizontal"
+  concat_multi_camera: null
   processor:
     _target_: fastwam.datasets.lerobot.processors.fastwam_processor.FastWAMProcessor
     shape_meta: ${data.train.shape_meta}

@@ -1,0 +1,57 @@
+{
+  "job_name": "fastwam-libero-train-wan21-rae-wan21-1-3b-ddtinit-causal",
+  "docker_image": "docker.hobot.cc/imagesys/fastwam-env:5090-torch280-cu128",
+  "num_workers": 1,
+  "gpu_per_worker": 8,
+  "cpu_per_worker": 24,
+  "cpu_mem_ratio": 8,
+  "wall_time": 20160,
+  "workspace_folder": "/home/users/nemo.liu-labs/code/WA/tmp_submit/fastwam-libero-train-wan21-rae-ddtinit-causal",
+  "clear_workspace": false,
+  "python_launcher": "python3",
+  "cmd": [
+    "export TASK=libero_uncond_2cam224_1e-4",
+    "export NPROC_PER_NODE=8",
+    "export FASTWAM_RAE_MODEL_ROOT=/horizon-bucket/robot_lab/users/nemo.liu/FastWM/RAE",
+    "export FASTWAM_RAE_REPO=$WORKING_PATH/RAE",
+    "export FASTWAM_ACCELERATE_CONFIG=scripts/accelerate_configs/accelerate_zero1_ds.yaml",
+    "export EXTRA_ARGS='model=fastwam_wan21_1_3b_rae_ddtinit batch_size=4 gradient_accumulation_steps=2 num_workers=2 log_every=10 model.mot_checkpoint_mixed_attn=true'",
+    "export FASTWAM_DEBUG_CUDA_SYNC=0",
+    "export CUDA_LAUNCH_BLOCKING=0",
+    "export NCCL_ASYNC_ERROR_HANDLING=1",
+    "export TORCH_NCCL_ASYNC_ERROR_HANDLING=1",
+    "export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True",
+    "export FASTWAM_TENSORBOARD_ROOT=/job_tboard",
+    "export PYTHONPATH=/home/users/nemo.liu-labs/code/WA/FastWAM/third_party/LIBERO:$PYTHONPATH",
+    "mkdir -p /job_tboard",
+    "ln -sfn /horizon-bucket/robot_lab2/users/tianwei.lin/data/fastwam/model checkpoints",
+    "mkdir -p data",
+    "ln -sfn /horizon-bucket/robot_lab2/users/tianwei.lin/data/fastwam/data/libero data/libero_mujoco3.3.2",
+    "ln -sfn /horizon-bucket/robot_lab2/users/tianwei.lin/data/fastwam/text_embeds_cache data/text_embeds_cache"
+  ],
+  "python_executable": "run.py",
+  "execute": true,
+  "project_id": "horizon-labs",
+  "queue_name": "project-5090-robot-lab-bcloud-bj",
+  "job_password": "88888888",
+  "input_bucket": [
+    "robot_lab",
+    "robot_lab2"
+  ],
+  "output_bucket": [
+    "robot_lab",
+    "robot_lab2"
+  ],
+  "priority": 5,
+  "to_upload": [
+    "run.py",
+    "run.bash",
+    "configs",
+    "scripts",
+    "src",
+    "third_party/RAE",
+    "pyproject.toml"
+  ],
+  "use_aidisdk": true,
+  "job_type": "train"
+}

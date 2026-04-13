@@ -126,6 +126,21 @@ class Wan22Core(torch.nn.Module):
         return prompt_emb.to(device=self.device), mask
 
     def _encode_video_latents(self, video_tensor, tiled=False, tile_size=(30, 52), tile_stride=(15, 26)):
+        if video_tensor.ndim == 6:
+            b, n_cam, c, t, h, w = video_tensor.shape
+            if c != 3:
+                raise ValueError(f"Expected RGB multi-camera video, got channel dim {c}")
+            flat_video = video_tensor.reshape(b * n_cam, c, t, h, w)
+            z = self.vae.encode(
+                flat_video,
+                device=self.device,
+                tiled=tiled,
+                tile_size=tile_size,
+                tile_stride=tile_stride,
+            )
+            _, zc, zt, zh, zw = z.shape
+            z = z.view(b, n_cam, zc, zt, zh, zw).permute(0, 2, 3, 4, 1, 5).reshape(b, zc, zt, zh, n_cam * zw)
+            return z
         z = self.vae.encode(
             video_tensor,
             device=self.device,
@@ -138,18 +153,41 @@ class Wan22Core(torch.nn.Module):
     def _encode_input_image_latents_tensor(self, input_image: torch.Tensor, tiled=False, tile_size=(30, 52), tile_stride=(15, 26)):
         if input_image.ndim == 3:
             input_image = input_image.unsqueeze(0)
-        if input_image.ndim != 4 or input_image.shape[0] != 1 or input_image.shape[1] != 3:
+        if input_image.ndim != 4 or input_image.shape[1] != 3:
             raise ValueError(
-                f"`input_image` must have shape [1,3,H,W] or [3,H,W], got {tuple(input_image.shape)}"
+                f"`input_image` must have shape [1,3,H,W], [N,3,H,W], or [3,H,W], got {tuple(input_image.shape)}"
             )
-        image = input_image.to(device=self.device)[0].unsqueeze(1)
-        z = self.vae.encode([image], device=self.device, tiled=tiled, tile_size=tile_size, tile_stride=tile_stride)
-        if isinstance(z, list):
-            z = z[0].unsqueeze(0)
-        return z
+        input_image = input_image.to(device=self.device, dtype=self.torch_dtype)
+        if input_image.shape[0] == 1:
+            image = input_image[0].unsqueeze(1)
+            z = self.vae.encode([image], device=self.device, tiled=tiled, tile_size=tile_size, tile_stride=tile_stride)
+            if isinstance(z, list):
+                z = z[0].unsqueeze(0)
+            return z
+        stacked_video = input_image.unsqueeze(0).unsqueeze(3)
+        return self._encode_video_latents(stacked_video, tiled=tiled, tile_size=tile_size, tile_stride=tile_stride)
 
-    def _decode_latents(self, latents, tiled=False, tile_size=(30, 52), tile_stride=(15, 26)):
-        video_tensor = self.vae.decode(latents, device=self.device, tiled=tiled, tile_size=tile_size, tile_stride=tile_stride)
+    def _decode_latents(self, latents, tiled=False, tile_size=(30, 52), tile_stride=(15, 26), num_cameras: int = 1):
+        if num_cameras > 1:
+            if latents.shape[-1] % num_cameras != 0:
+                raise ValueError(
+                    f"Cannot evenly split latent width {latents.shape[-1]} across {num_cameras} cameras."
+                )
+            latent_w = latents.shape[-1] // num_cameras
+            decoded_cameras = []
+            for cam_idx in range(num_cameras):
+                cam_latents = latents[..., cam_idx * latent_w : (cam_idx + 1) * latent_w]
+                cam_video = self.vae.decode(
+                    cam_latents,
+                    device=self.device,
+                    tiled=tiled,
+                    tile_size=tile_size,
+                    tile_stride=tile_stride,
+                )
+                decoded_cameras.append(cam_video)
+            video_tensor = torch.cat(decoded_cameras, dim=-1)
+        else:
+            video_tensor = self.vae.decode(latents, device=self.device, tiled=tiled, tile_size=tile_size, tile_stride=tile_stride)
         video_tensor = video_tensor.squeeze(0).detach().float().clamp(-1, 1)
         video_tensor = ((video_tensor + 1.0) * 127.5).to(torch.uint8).cpu()
         frames = []
@@ -181,9 +219,13 @@ class Wan22Core(torch.nn.Module):
             raise TypeError(
                 f"`sample['video']` must be a torch.Tensor with shape [B, 3, T, H, W], got {type(video)}"
             )
-        if video.ndim != 5:
-            raise ValueError(f"`sample['video']` must be 5D [B, 3, T, H, W], got shape {tuple(video.shape)}")
-        if video.shape[1] != 3:
+        if video.ndim == 6:
+            batch_size, _, channels, num_frames, height, width = video.shape
+        elif video.ndim == 5:
+            batch_size, channels, num_frames, height, width = video.shape
+        else:
+            raise ValueError(f"`sample['video']` must be 5D or 6D, got shape {tuple(video.shape)}")
+        if channels != 3:
             raise ValueError(f"`sample['video']` channel dimension must be 3, got shape {tuple(video.shape)}")
 
         if isinstance(prompt, str):
@@ -193,7 +235,6 @@ class Wan22Core(torch.nn.Module):
         else:
             raise TypeError(f"`sample['prompt']` must be str or list[str], got {type(prompt)}")
 
-        batch_size, _, num_frames, height, width = video.shape
         if len(prompt_list) != batch_size:
             raise ValueError(
                 f"Prompt batch mismatch: got len(prompt)={len(prompt_list)} and video batch={batch_size}"
@@ -304,9 +345,9 @@ class Wan22Core(torch.nn.Module):
         self.eval()
         if input_image.ndim == 3:
             input_image = input_image.unsqueeze(0)
-        if input_image.ndim != 4 or input_image.shape[0] != 1 or input_image.shape[1] != 3:
+        if input_image.ndim != 4 or input_image.shape[1] != 3:
             raise ValueError(
-                f"`input_image` must have shape [1,3,H,W] or [3,H,W], got {tuple(input_image.shape)}"
+                f"`input_image` must have shape [1,3,H,W], [N,3,H,W], or [3,H,W], got {tuple(input_image.shape)}"
             )
         _, _, height, width = input_image.shape
         checked_h, checked_w, _ = self._check_resize_height_width(height, width, num_frames)
@@ -317,8 +358,11 @@ class Wan22Core(torch.nn.Module):
         self._validate_num_frames(num_frames)
 
         latent_t = (num_frames - 1) // self._vae_temporal_factor() + 1
-        latent_h = height // self.vae.upsampling_factor
-        latent_w = width // self.vae.upsampling_factor
+
+        input_image = input_image.to(device=self.device, dtype=self.torch_dtype)
+        z = self._encode_input_image_latents_tensor(input_image=input_image, tiled=tiled)
+        latent_h = int(z.shape[-2])
+        latent_w = int(z.shape[-1])
 
         generator = None if seed is None else torch.Generator(device=rand_device).manual_seed(seed)
         latents = torch.randn(
@@ -327,7 +371,6 @@ class Wan22Core(torch.nn.Module):
             device=rand_device,
             dtype=torch.float32,
         ).to(device=self.device, dtype=self.torch_dtype)
-        input_image = input_image.to(device=self.device, dtype=self.torch_dtype)
         if action is not None:
             action = action.to(device=self.device, dtype=latents.dtype)
             if action.ndim != 2:
@@ -341,7 +384,6 @@ class Wan22Core(torch.nn.Module):
         if action_cfg_scale != 1.0 and action is None:
             raise ValueError("`action_cfg_scale` != 1.0 requires non-null `action` input.")
 
-        z = self._encode_input_image_latents_tensor(input_image=input_image, tiled=tiled)
         latents[:, :, 0:1] = z
         first_frame_latents = z
         fuse_flag = True
@@ -393,7 +435,7 @@ class Wan22Core(torch.nn.Module):
             latents = self.infer_scheduler.step(noise_pred, step_delta, latents)
             latents[:, :, 0:1] = first_frame_latents
 
-        return {"video": self._decode_latents(latents, tiled=tiled)}
+        return {"video": self._decode_latents(latents, tiled=tiled, num_cameras=max(1, int(input_image.shape[0])))}
 
     def save_checkpoint(self, path, optimizer=None, step=None):
         payload = {

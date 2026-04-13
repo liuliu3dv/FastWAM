@@ -277,7 +277,9 @@ class ActionDiT(nn.Module):
                 f"Action token length {seq_len} exceeds RoPE cache {self.freqs.shape[0]}."
             )
 
-        t = self.time_embedding(sinusoidal_embedding_1d(self.freq_dim, timestep))
+        t = self.time_embedding(
+            sinusoidal_embedding_1d(self.freq_dim, timestep).to(dtype=self.time_embedding[0].weight.dtype)
+        )
         t_mod = self.time_projection(t).unflatten(1, (6, self.hidden_dim))
 
         tokens = self.action_encoder(action_tokens)

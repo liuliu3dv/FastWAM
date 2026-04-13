@@ -253,6 +253,11 @@ run_libero_eval() {
     CONFIG="${CONFIG%.yaml}" # delete suffix .yaml
     export CONFIG
 
+    PYTHON_BIN=${PYTHON_BIN:-"$(command -v python)"}
+    LIBERO_PYTHONPATH=${LIBERO_PYTHONPATH:-"$ROOT_DIR/third_party/LIBERO"}
+    NCCL_P2P_DISABLE=${NCCL_P2P_DISABLE:-1}
+    NCCL_IB_DISABLE=${NCCL_IB_DISABLE:-1}
+
     echo "CKPT: $CKPT"
     echo "CONFIG: $CONFIG"
     echo "ROOT_DIR: $ROOT_DIR"
@@ -337,7 +342,9 @@ run_libero_eval() {
         tmux send-keys -t $SESSION_NAME:$pane_info "clear" C-m 2>/dev/null
         tmux send-keys -t $SESSION_NAME:$pane_info "source ~/.bashrc && cd $ROOT_DIR && export EXP_NAME=$EXP_NAME && \
             STATUS_FILE='$status_file' LOG_FILE='$log_file' RESULT_FILE='$result_file' && \
-            CUDA_VISIBLE_DEVICES=$gpu_id python experiments/libero/eval_libero_single.py \
+            export PYTHONPATH=\"$LIBERO_PYTHONPATH:\$PYTHONPATH\" && \
+            export NCCL_P2P_DISABLE=$NCCL_P2P_DISABLE && export NCCL_IB_DISABLE=$NCCL_IB_DISABLE && \
+            CUDA_VISIBLE_DEVICES=$gpu_id \"$PYTHON_BIN\" experiments/libero/eval_libero_single.py \
             task=$CONFIG ckpt=$CKPT \
             EVALUATION.task_suite_name=$suite EVALUATION.task_id=$task_id gpu_id=$gpu_id \
             EVALUATION.num_trials=$NUM_TRIALS EVALUATION.output_dir=$OUTPUT_DIR $EXTRA_ARGS > \"\$LOG_FILE\" 2>&1; \

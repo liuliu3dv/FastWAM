@@ -32,7 +32,7 @@ def sinusoidal_embedding_1d(dim, position):
     sinusoid = torch.outer(position.type(torch.float64), torch.pow(
         10000, -torch.arange(dim//2, dtype=torch.float64, device=position.device).div(dim//2)))
     x = torch.cat([torch.cos(sinusoid), torch.sin(sinusoid)], dim=1)
-    return x.to(position.dtype)
+    return x.to(dtype=torch.float32)
 
 
 def precompute_freqs_cis_3d(dim: int, end: int = 1024, theta: float = 10000.0):
@@ -169,30 +169,69 @@ class AttentionModule(nn.Module):
 
 
 class SelfAttention(nn.Module):
-    def __init__(self, hidden_dim: int, attn_head_dim: int, num_heads: int, eps: float = 1e-6):
+    def __init__(
+        self,
+        hidden_dim: int,
+        attn_head_dim: int,
+        num_heads: int,
+        eps: float = 1e-6,
+        use_fused_qkv: bool = False,
+        use_qk_norm: bool = True,
+    ):
         super().__init__()
         self.hidden_dim = hidden_dim
         self.num_heads = num_heads
         self.attn_head_dim = attn_head_dim
         self.attn_hidden_dim = self.num_heads * self.attn_head_dim
+        self.use_fused_qkv = use_fused_qkv
+        self.use_qk_norm = use_qk_norm
 
-        self.q = nn.Linear(hidden_dim, self.attn_hidden_dim)
-        self.k = nn.Linear(hidden_dim, self.attn_hidden_dim)
-        self.v = nn.Linear(hidden_dim, self.attn_hidden_dim)
+        if use_fused_qkv:
+            self.qkv = nn.Linear(hidden_dim, self.attn_hidden_dim * 3)
+            self.q = None
+            self.k = None
+            self.v = None
+        else:
+            self.q = nn.Linear(hidden_dim, self.attn_hidden_dim)
+            self.k = nn.Linear(hidden_dim, self.attn_hidden_dim)
+            self.v = nn.Linear(hidden_dim, self.attn_hidden_dim)
+            self.qkv = None
         self.o = nn.Linear(self.attn_hidden_dim, hidden_dim)
-        self.norm_q = RMSNorm(self.attn_hidden_dim, eps=eps)
-        self.norm_k = RMSNorm(self.attn_hidden_dim, eps=eps)
-        
-        # self.attn = AttentionModule(self.num_heads)
+        norm_dim = self.attn_head_dim if use_fused_qkv else self.attn_hidden_dim
+        self.norm_q = RMSNorm(norm_dim, eps=eps) if use_qk_norm else nn.Identity()
+        self.norm_k = RMSNorm(norm_dim, eps=eps) if use_qk_norm else nn.Identity()
 
-    def forward(self, x, freqs, self_attn_mask: Optional[torch.Tensor] = None):
-        q = self.norm_q(self.q(x))
-        k = self.norm_k(self.k(x))
-        v = self.v(x)
+    def _apply_qk_norm(self, q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if not self.use_qk_norm:
+            return q, k
+        if not self.use_fused_qkv:
+            return self.norm_q(q), self.norm_k(k)
+        bsz, seq_len, _ = q.shape
+        q = q.view(bsz, seq_len, self.num_heads, self.attn_head_dim)
+        k = k.view(bsz, seq_len, self.num_heads, self.attn_head_dim)
+        q = self.norm_q(q)
+        k = self.norm_k(k)
+        return q.reshape(bsz, seq_len, self.attn_hidden_dim), k.reshape(bsz, seq_len, self.attn_hidden_dim)
+
+    def compute_qkv(self, x: torch.Tensor, freqs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.use_fused_qkv:
+            q, k, v = self.qkv(x).chunk(3, dim=-1)
+        else:
+            q = self.q(x)
+            k = self.k(x)
+            v = self.v(x)
+        q, k = self._apply_qk_norm(q, k)
         q = rope_apply(q, freqs, self.num_heads)
         k = rope_apply(k, freqs, self.num_heads)
-        x = flash_attention(q=q, k=k, v=v, num_heads=self.num_heads, ctx_mask=self_attn_mask)
+        return q, k, v
+
+    def project_out(self, x: torch.Tensor) -> torch.Tensor:
         return self.o(x)
+
+    def forward(self, x, freqs, self_attn_mask: Optional[torch.Tensor] = None):
+        q, k, v = self.compute_qkv(x, freqs)
+        x = flash_attention(q=q, k=k, v=v, num_heads=self.num_heads, ctx_mask=self_attn_mask)
+        return self.project_out(x)
 
 
 class CrossAttention(nn.Module):
@@ -227,22 +266,62 @@ class GateModule(nn.Module):
     def forward(self, x, gate, residual):
         return x + gate * residual
 
+
+class SwiGLUFFN(nn.Module):
+    def __init__(self, hidden_dim: int, ffn_dim: int):
+        super().__init__()
+        hidden_features = max(int((2 * ffn_dim) / 3), 1)
+        self.w12 = nn.Linear(hidden_dim, hidden_features * 2)
+        self.w3 = nn.Linear(hidden_features, hidden_dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x12 = self.w12(x)
+        x1, x2 = x12.chunk(2, dim=-1)
+        return self.w3(F.silu(x1) * x2)
+
 class DiTBlock(nn.Module):
-    def __init__(self,  hidden_dim: int, attn_head_dim: int, num_heads: int, ffn_dim: int, eps: float = 1e-6):
+    def __init__(
+        self,
+        hidden_dim: int,
+        attn_head_dim: int,
+        num_heads: int,
+        ffn_dim: int,
+        eps: float = 1e-6,
+        use_rmsnorm: bool = False,
+        use_swiglu_ffn: bool = False,
+        use_fused_qkv_self_attn: bool = False,
+        use_qk_norm: bool = True,
+    ):
         super().__init__()
         self.hidden_dim = hidden_dim
         self.attn_head_dim = attn_head_dim
         self.num_heads = num_heads
         self.ffn_dim = ffn_dim
+        self.use_rmsnorm = use_rmsnorm
+        self.use_swiglu_ffn = use_swiglu_ffn
 
-        self.self_attn = SelfAttention(hidden_dim, attn_head_dim, num_heads, eps)
+        self.self_attn = SelfAttention(
+            hidden_dim,
+            attn_head_dim,
+            num_heads,
+            eps,
+            use_fused_qkv=use_fused_qkv_self_attn,
+            use_qk_norm=use_qk_norm,
+        )
         self.cross_attn = CrossAttention(
             hidden_dim, attn_head_dim, num_heads, eps)
-        self.norm1 = nn.LayerNorm(hidden_dim, eps=eps, elementwise_affine=False)
-        self.norm2 = nn.LayerNorm(hidden_dim, eps=eps, elementwise_affine=False)
+        if use_rmsnorm:
+            self.norm1 = RMSNorm(hidden_dim, eps=eps)
+            self.norm2 = RMSNorm(hidden_dim, eps=eps)
+        else:
+            self.norm1 = nn.LayerNorm(hidden_dim, eps=eps, elementwise_affine=False)
+            self.norm2 = nn.LayerNorm(hidden_dim, eps=eps, elementwise_affine=False)
         self.norm3 = nn.LayerNorm(hidden_dim, eps=eps)
-        self.ffn = nn.Sequential(nn.Linear(hidden_dim, ffn_dim), nn.GELU(
-            approximate='tanh'), nn.Linear(ffn_dim, hidden_dim))
+        if use_swiglu_ffn:
+            self.ffn = SwiGLUFFN(hidden_dim, ffn_dim)
+        else:
+            self.ffn = nn.Sequential(nn.Linear(hidden_dim, ffn_dim), nn.GELU(
+                approximate='tanh'), nn.Linear(ffn_dim, hidden_dim))
         self.modulation = nn.Parameter(torch.randn(1, 6, hidden_dim) / hidden_dim**0.5)
         self.gate = GateModule()
 
@@ -335,6 +414,10 @@ class WanVideoDiT(torch.nn.Module):
         action_group_causal_mask_mode = "causal",
         video_attention_mask_mode: str = "bidirectional",
         use_gradient_checkpointing: bool = False,
+        use_rmsnorm_blocks: bool = False,
+        use_swiglu_ffn_blocks: bool = False,
+        use_fused_qkv_self_attn: bool = False,
+        use_qk_norm_in_self_attn: bool = True,
     ):
         super().__init__()
         self.hidden_dim = hidden_dim
@@ -379,7 +462,17 @@ class WanVideoDiT(torch.nn.Module):
         self.time_projection = nn.Sequential(
             nn.SiLU(), nn.Linear(hidden_dim, hidden_dim * 6))
         self.blocks = nn.ModuleList([
-            DiTBlock(hidden_dim, attn_head_dim, num_heads, ffn_dim, eps)
+            DiTBlock(
+                hidden_dim,
+                attn_head_dim,
+                num_heads,
+                ffn_dim,
+                eps,
+                use_rmsnorm=use_rmsnorm_blocks,
+                use_swiglu_ffn=use_swiglu_ffn_blocks,
+                use_fused_qkv_self_attn=use_fused_qkv_self_attn,
+                use_qk_norm=use_qk_norm_in_self_attn,
+            )
             for _ in range(num_layers)
         ])
         self.head = Head(hidden_dim, out_dim, patch_size, eps)
@@ -545,12 +638,16 @@ class WanVideoDiT(torch.nn.Module):
             ) * timestep.view(batch_size, 1, 1)
             token_timesteps[:, 0, :] = 0
             token_timesteps = token_timesteps.reshape(batch_size, -1)
-            token_t_emb = sinusoidal_embedding_1d(self.freq_dim, token_timesteps.reshape(-1))
+            token_t_emb = sinusoidal_embedding_1d(self.freq_dim, token_timesteps.reshape(-1)).to(
+                dtype=self.time_embedding[0].weight.dtype
+            )
             t = self.time_embedding(token_t_emb).reshape(batch_size, -1, self.hidden_dim)
             t_mod = self.time_projection(t).unflatten(2, (6, self.hidden_dim))
         else:
             raise NotImplementedError("Only support seperated_timestep with fuse_vae_embedding_in_latents for now.")
-            t = self.time_embedding(sinusoidal_embedding_1d(self.freq_dim, timestep))
+            t = self.time_embedding(
+                sinusoidal_embedding_1d(self.freq_dim, timestep).to(dtype=self.time_embedding[0].weight.dtype)
+            )
             t_mod = self.time_projection(t).unflatten(1, (6, self.hidden_dim))
         x = self.patchify(x, control_camera_latents_input=control_camera_latents_input)
         f, h, w = x.shape[2:]
@@ -561,7 +658,7 @@ class WanVideoDiT(torch.nn.Module):
             action_len = action.shape[1]
             action_emb = self.action_embedding(action) # (B, action_len, dim)
             action_pos_embed = sinusoidal_embedding_1d(self.hidden_dim, 
-                torch.arange(action_len, device=action_emb.device)) # (action_len, dim)
+                torch.arange(action_len, device=action_emb.device)).to(dtype=action_emb.dtype) # (action_len, dim)
             action_emb = action_emb + action_pos_embed.unsqueeze(0) # (B, action_len, dim)
             context = torch.cat([context, action_emb], dim=1) # (B, context_len + action_len, dim)
 

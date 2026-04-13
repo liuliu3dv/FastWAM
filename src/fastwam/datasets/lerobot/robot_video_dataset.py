@@ -42,6 +42,8 @@ class RobotVideoDataset(torch.utils.data.Dataset):
         max_padding_retry: int = 3,
         concat_multi_camera: str = "horizontal", # "horizontal", "vertical", "robotwin", or None
         override_instruction: Optional[str] = None, # whether to hardcode a specific instruction for all samples, for debugging
+        max_episodes_per_dataset: Optional[int] = None,
+        max_samples: Optional[int] = None,
     ):
         self.lerobot_dataset = BaseLerobotDataset(
             dataset_dirs=dataset_dirs,
@@ -51,6 +53,8 @@ class RobotVideoDataset(torch.utils.data.Dataset):
             val_set_proportion=val_set_proportion,
             is_training_set=is_training_set,
             global_sample_stride=global_sample_stride,
+            max_episodes_per_dataset=max_episodes_per_dataset,
+            max_samples=max_samples,
         )
     
         self.num_frames = num_frames
@@ -176,7 +180,7 @@ class RobotVideoDataset(torch.utils.data.Dataset):
             )  # [T_video, C, 128, 160]
             bottom = torch.cat([cam_left, cam_right], dim=-1)  # [T_video, C, 128, 320]
             video = torch.cat([cam_top, bottom], dim=-2)  # [T_video, C, 384, 320]
-        elif num_cameras > 1:
+        elif num_cameras > 1 and self.concat_multi_camera not in (None, "none", "separate"):
             if self.concat_multi_camera == "horizontal":
                 video = torch.cat([video[i] for i in range(num_cameras)], dim=-1)  # [T_video, C, H, num_cameras*W]
             elif self.concat_multi_camera == "vertical":
@@ -186,15 +190,22 @@ class RobotVideoDataset(torch.utils.data.Dataset):
                     f"Invalid concat_multi_camera: {self.concat_multi_camera}. "
                     "Expected one of: horizontal, vertical, robotwin."
                 )
-        else:
+        elif num_cameras == 1:
             video = video.squeeze(0)  # [T_video, C, H, W]
 
         # final resize and normalization
-        video = self.resize_transform(video)
-        video = self.crop_transform(video)
-        video = self.normalize_transform(video)  # [T_video, C, H, W]
-
-        video = video.permute(1, 0, 2, 3) # [C, T_video, H, W], range [-1, 1]
+        if video.ndim == 5:
+            video = video.reshape(num_cameras * T_video, C, H, W)
+            video = self.resize_transform(video)
+            video = self.crop_transform(video)
+            video = self.normalize_transform(video)
+            _, C_out, H_out, W_out = video.shape
+            video = video.view(num_cameras, T_video, C_out, H_out, W_out).permute(0, 2, 1, 3, 4).contiguous()
+        else:
+            video = self.resize_transform(video)
+            video = self.crop_transform(video)
+            video = self.normalize_transform(video)  # [T_video, C, H, W]
+            video = video.permute(1, 0, 2, 3).contiguous() # [C, T_video, H, W], range [-1, 1]
 
         # Proxy (from lerobot): 
         #   action: [num_frames-1, action_dim] # start from t0, except the last frame

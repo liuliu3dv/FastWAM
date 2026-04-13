@@ -107,7 +107,7 @@ class MoT(nn.Module):
         gate_mlp: torch.Tensor,
         context_payload: Optional[dict],
     ) -> torch.Tensor:
-        x = block.gate(residual_x, gate_msa, block.self_attn.o(mixed_attn_out))
+        x = block.gate(residual_x, gate_msa, block.self_attn.project_out(mixed_attn_out))
 
         if context_payload is not None:
             context = context_payload.get("context")
@@ -162,13 +162,7 @@ class MoT(nn.Module):
         """
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self._split_modulation(block, t_mod)
         attn_input = modulate(block.norm1(x), shift_msa, scale_msa)
-
-        q = block.self_attn.norm_q(block.self_attn.q(attn_input))
-        k = block.self_attn.norm_k(block.self_attn.k(attn_input))
-        v = block.self_attn.v(attn_input)
-
-        q = rope_apply(q, freqs, block.num_heads)
-        k = rope_apply(k, freqs, block.num_heads)
+        q, k, v = block.self_attn.compute_qkv(attn_input, freqs)
 
         use_gradient_checkpointing = bool(getattr(expert, "use_gradient_checkpointing", False))
         return (

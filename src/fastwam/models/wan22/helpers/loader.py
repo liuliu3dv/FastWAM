@@ -145,6 +145,349 @@ def _load_state_dict_with_resize(
         )
 
 
+def _load_rae_dit_state_dict(path: str) -> dict[str, torch.Tensor]:
+    payload = torch.load(path, map_location="cpu")
+    if not isinstance(payload, dict):
+        raise ValueError(f"Invalid RAE DiT checkpoint type from {path}: {type(payload)}")
+    if "model_state" in payload and isinstance(payload["model_state"], dict):
+        return payload["model_state"]
+    if "state_dict" in payload and isinstance(payload["state_dict"], dict):
+        return payload["state_dict"]
+    return payload
+
+
+def _resize_rae_patch_embedding_weight(
+    src: torch.Tensor,
+    target_shape: tuple[int, ...],
+) -> torch.Tensor:
+    if src.ndim != 4 or len(target_shape) != 5:
+        raise ValueError(
+            f"Expected RAE patch weight [O,I,H,W] -> target [O,I,T,H,W], got {tuple(src.shape)} -> {target_shape}"
+        )
+    target_out, target_in, target_t, target_h, target_w = target_shape
+    base = src.unsqueeze(2)
+    base = _resize_tensor_to_shape(base, (target_out, target_in, 1, 1, 1))
+    patch_volume = max(target_t * target_h * target_w, 1)
+    expanded = base.expand(target_out, target_in, target_t, target_h, target_w).clone()
+    return (expanded / patch_volume).to(dtype=src.dtype)
+
+
+def _resize_rae_head_weight(
+    src: torch.Tensor,
+    target_shape: tuple[int, ...],
+    patch_size: tuple[int, int, int],
+) -> torch.Tensor:
+    if src.ndim != 2 or len(target_shape) != 2:
+        raise ValueError(
+            f"Expected RAE head weight [O,I] -> target [O,I], got {tuple(src.shape)} -> {target_shape}"
+        )
+    patch_volume = max(int(patch_size[0]) * int(patch_size[1]) * int(patch_size[2]), 1)
+    target_out, target_in = target_shape
+    if target_out % patch_volume != 0:
+        raise ValueError(
+            f"Target out dim must be divisible by patch volume {patch_volume}, got {target_out}"
+        )
+    base_out = target_out // patch_volume
+    resized = _resize_tensor_to_shape(src, (base_out, target_in))
+    return torch.cat([resized] * patch_volume, dim=0).to(dtype=src.dtype)
+
+
+def _resize_rae_head_bias(
+    src: torch.Tensor,
+    target_shape: tuple[int, ...],
+    patch_size: tuple[int, int, int],
+) -> torch.Tensor:
+    if src.ndim != 1 or len(target_shape) != 1:
+        raise ValueError(
+            f"Expected RAE head bias [O] -> target [O], got {tuple(src.shape)} -> {target_shape}"
+        )
+    patch_volume = max(int(patch_size[0]) * int(patch_size[1]) * int(patch_size[2]), 1)
+    target_out = target_shape[0]
+    if target_out % patch_volume != 0:
+        raise ValueError(
+            f"Target out dim must be divisible by patch volume {patch_volume}, got {target_out}"
+        )
+    base_out = target_out // patch_volume
+    resized = _resize_tensor_to_shape(src, (base_out,))
+    return torch.cat([resized] * patch_volume, dim=0).to(dtype=src.dtype)
+
+
+def _split_qkv(src_weight: torch.Tensor, src_bias: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    if src_weight.ndim != 2 or src_weight.shape[0] % 3 != 0:
+        raise ValueError(f"Expected fused qkv weight [3H, H], got {tuple(src_weight.shape)}")
+    q_w, k_w, v_w = src_weight.chunk(3, dim=0)
+    if src_bias is None:
+        return q_w, k_w, v_w, None, None, None
+    if src_bias.ndim != 1 or src_bias.shape[0] % 3 != 0:
+        raise ValueError(f"Expected fused qkv bias [3H], got {tuple(src_bias.shape)}")
+    q_b, k_b, v_b = src_bias.chunk(3, dim=0)
+    return q_w, k_w, v_w, q_b, k_b, v_b
+
+
+def _resize_rae_ffn_in_weight(src: torch.Tensor, target_shape: tuple[int, ...]) -> torch.Tensor:
+    if src.ndim != 2 or src.shape[0] % 2 != 0:
+        raise ValueError(f"Expected SwiGLU w12 weight [2H, D], got {tuple(src.shape)}")
+    return _resize_tensor_to_shape(src, target_shape)
+
+
+def _resize_rae_ffn_in_bias(src: torch.Tensor, target_shape: tuple[int, ...]) -> torch.Tensor:
+    if src.ndim != 1 or src.shape[0] % 2 != 0:
+        raise ValueError(f"Expected SwiGLU w12 bias [2H], got {tuple(src.shape)}")
+    return _resize_tensor_to_shape(src, target_shape)
+
+
+def _resize_rae_head_modulation(
+    src_bias: torch.Tensor,
+    target_shape: tuple[int, ...],
+) -> torch.Tensor:
+    if src_bias.ndim != 1 or len(target_shape) != 3:
+        raise ValueError(f"Expected final layer bias [2H] -> target [1,2,H], got {tuple(src_bias.shape)} -> {target_shape}")
+    _, num_chunks, hidden_dim = target_shape
+    resized = _resize_tensor_to_shape(src_bias, (num_chunks, hidden_dim))
+    return resized.unsqueeze(0).to(dtype=src_bias.dtype)
+
+
+def _build_rae_full_overlay(
+    model: WanVideoDiT,
+    state_dict: dict[str, torch.Tensor],
+) -> dict[str, torch.Tensor]:
+    model_state = model.state_dict()
+    patch_size = tuple(int(v) for v in model.patch_size)
+    overlay: dict[str, torch.Tensor] = {
+        "patch_embedding.weight": _resize_rae_patch_embedding_weight(
+            state_dict["x_embedder.proj.weight"],
+            tuple(model_state["patch_embedding.weight"].shape),
+        ),
+        "patch_embedding.bias": _resize_tensor_to_shape(
+            state_dict["x_embedder.proj.bias"],
+            tuple(model_state["patch_embedding.bias"].shape),
+        ),
+        "time_embedding.0.weight": _resize_tensor_to_shape(
+            state_dict["t_embedder.mlp.0.weight"],
+            tuple(model_state["time_embedding.0.weight"].shape),
+        ),
+        "time_embedding.0.bias": _resize_tensor_to_shape(
+            state_dict["t_embedder.mlp.0.bias"],
+            tuple(model_state["time_embedding.0.bias"].shape),
+        ),
+        "time_embedding.2.weight": _resize_tensor_to_shape(
+            state_dict["t_embedder.mlp.2.weight"],
+            tuple(model_state["time_embedding.2.weight"].shape),
+        ),
+        "time_embedding.2.bias": _resize_tensor_to_shape(
+            state_dict["t_embedder.mlp.2.bias"],
+            tuple(model_state["time_embedding.2.bias"].shape),
+        ),
+        "head.modulation": _resize_rae_head_modulation(
+            state_dict["final_layer.adaLN_modulation.1.bias"],
+            tuple(model_state["head.modulation"].shape),
+        ),
+        "head.head.weight": _resize_rae_head_weight(
+            state_dict["final_layer.linear.weight"],
+            tuple(model_state["head.head.weight"].shape),
+            patch_size,
+        ),
+        "head.head.bias": _resize_rae_head_bias(
+            state_dict["final_layer.linear.bias"],
+            tuple(model_state["head.head.bias"].shape),
+            patch_size,
+        ),
+    }
+
+    time_proj_w = []
+    time_proj_b = []
+    num_blocks = len(model.blocks)
+    for i in range(num_blocks):
+        prefix = f"blocks.{i}"
+        required_keys = {
+            f"{prefix}.attn.qkv.weight",
+            f"{prefix}.attn.qkv.bias",
+            f"{prefix}.attn.proj.weight",
+            f"{prefix}.attn.proj.bias",
+            f"{prefix}.mlp.w12.weight",
+            f"{prefix}.mlp.w12.bias",
+            f"{prefix}.mlp.w3.weight",
+            f"{prefix}.mlp.w3.bias",
+            f"{prefix}.adaLN_modulation.1.weight",
+            f"{prefix}.adaLN_modulation.1.bias",
+        }
+        missing = sorted(required_keys - set(state_dict.keys()))
+        if missing:
+            raise ValueError(f"RAE DiT checkpoint missing required block keys for block {i}: {missing}")
+
+        q_w, k_w, v_w, q_b, k_b, v_b = _split_qkv(
+            state_dict[f"{prefix}.attn.qkv.weight"],
+            state_dict[f"{prefix}.attn.qkv.bias"],
+        )
+        if f"{prefix}.self_attn.qkv.weight" in model_state:
+            overlay[f"{prefix}.self_attn.qkv.weight"] = _resize_tensor_to_shape(
+                state_dict[f"{prefix}.attn.qkv.weight"],
+                tuple(model_state[f"{prefix}.self_attn.qkv.weight"].shape),
+            )
+            overlay[f"{prefix}.self_attn.qkv.bias"] = _resize_tensor_to_shape(
+                state_dict[f"{prefix}.attn.qkv.bias"],
+                tuple(model_state[f"{prefix}.self_attn.qkv.bias"].shape),
+            )
+        else:
+            overlay[f"{prefix}.self_attn.q.weight"] = _resize_tensor_to_shape(
+                q_w,
+                tuple(model_state[f"{prefix}.self_attn.q.weight"].shape),
+            )
+            overlay[f"{prefix}.self_attn.k.weight"] = _resize_tensor_to_shape(
+                k_w,
+                tuple(model_state[f"{prefix}.self_attn.k.weight"].shape),
+            )
+            overlay[f"{prefix}.self_attn.v.weight"] = _resize_tensor_to_shape(
+                v_w,
+                tuple(model_state[f"{prefix}.self_attn.v.weight"].shape),
+            )
+            overlay[f"{prefix}.self_attn.q.bias"] = _resize_tensor_to_shape(
+                q_b,
+                tuple(model_state[f"{prefix}.self_attn.q.bias"].shape),
+            )
+            overlay[f"{prefix}.self_attn.k.bias"] = _resize_tensor_to_shape(
+                k_b,
+                tuple(model_state[f"{prefix}.self_attn.k.bias"].shape),
+            )
+            overlay[f"{prefix}.self_attn.v.bias"] = _resize_tensor_to_shape(
+                v_b,
+                tuple(model_state[f"{prefix}.self_attn.v.bias"].shape),
+            )
+        overlay[f"{prefix}.self_attn.o.weight"] = _resize_tensor_to_shape(
+            state_dict[f"{prefix}.attn.proj.weight"],
+            tuple(model_state[f"{prefix}.self_attn.o.weight"].shape),
+        )
+        overlay[f"{prefix}.self_attn.o.bias"] = _resize_tensor_to_shape(
+            state_dict[f"{prefix}.attn.proj.bias"],
+            tuple(model_state[f"{prefix}.self_attn.o.bias"].shape),
+        )
+        if f"{prefix}.norm1.weight" in model_state:
+            overlay[f"{prefix}.norm1.weight"] = _resize_tensor_to_shape(
+                state_dict[f"{prefix}.norm1.weight"],
+                tuple(model_state[f"{prefix}.norm1.weight"].shape),
+            )
+        if f"{prefix}.norm2.weight" in model_state:
+            overlay[f"{prefix}.norm2.weight"] = _resize_tensor_to_shape(
+                state_dict[f"{prefix}.norm2.weight"],
+                tuple(model_state[f"{prefix}.norm2.weight"].shape),
+            )
+        if f"{prefix}.ffn.w12.weight" in model_state:
+            overlay[f"{prefix}.ffn.w12.weight"] = _resize_rae_ffn_in_weight(
+                state_dict[f"{prefix}.mlp.w12.weight"],
+                tuple(model_state[f"{prefix}.ffn.w12.weight"].shape),
+            )
+            overlay[f"{prefix}.ffn.w12.bias"] = _resize_rae_ffn_in_bias(
+                state_dict[f"{prefix}.mlp.w12.bias"],
+                tuple(model_state[f"{prefix}.ffn.w12.bias"].shape),
+            )
+            overlay[f"{prefix}.ffn.w3.weight"] = _resize_tensor_to_shape(
+                state_dict[f"{prefix}.mlp.w3.weight"],
+                tuple(model_state[f"{prefix}.ffn.w3.weight"].shape),
+            )
+            overlay[f"{prefix}.ffn.w3.bias"] = _resize_tensor_to_shape(
+                state_dict[f"{prefix}.mlp.w3.bias"],
+                tuple(model_state[f"{prefix}.ffn.w3.bias"].shape),
+            )
+        else:
+            overlay[f"{prefix}.ffn.0.weight"] = _resize_rae_ffn_in_weight(
+                state_dict[f"{prefix}.mlp.w12.weight"],
+                tuple(model_state[f"{prefix}.ffn.0.weight"].shape),
+            )
+            overlay[f"{prefix}.ffn.0.bias"] = _resize_rae_ffn_in_bias(
+                state_dict[f"{prefix}.mlp.w12.bias"],
+                tuple(model_state[f"{prefix}.ffn.0.bias"].shape),
+            )
+            overlay[f"{prefix}.ffn.2.weight"] = _resize_tensor_to_shape(
+                state_dict[f"{prefix}.mlp.w3.weight"],
+                tuple(model_state[f"{prefix}.ffn.2.weight"].shape),
+            )
+            overlay[f"{prefix}.ffn.2.bias"] = _resize_tensor_to_shape(
+                state_dict[f"{prefix}.mlp.w3.bias"],
+                tuple(model_state[f"{prefix}.ffn.2.bias"].shape),
+            )
+        time_proj_w.append(
+            _resize_tensor_to_shape(
+                state_dict[f"{prefix}.adaLN_modulation.1.weight"],
+                tuple(model_state["time_projection.1.weight"].shape),
+            )
+        )
+        time_proj_b.append(
+            _resize_tensor_to_shape(
+                state_dict[f"{prefix}.adaLN_modulation.1.bias"],
+                tuple(model_state["time_projection.1.bias"].shape),
+            )
+        )
+
+    if time_proj_w:
+        overlay["time_projection.1.weight"] = torch.stack(time_proj_w, dim=0).mean(dim=0)
+        overlay["time_projection.1.bias"] = torch.stack(time_proj_b, dim=0).mean(dim=0)
+    return overlay
+
+
+def _overlay_video_dit_from_rae_dit(
+    model: WanVideoDiT,
+    *,
+    rae_dit_path: str,
+    policy: str = "io_only",
+) -> None:
+    state_dict = _load_rae_dit_state_dict(rae_dit_path)
+    model_state = model.state_dict()
+    init_policy = str(policy or "io_only").strip().lower()
+
+    required_keys = {
+        "x_embedder.proj.weight",
+        "x_embedder.proj.bias",
+        "t_embedder.mlp.0.weight",
+        "t_embedder.mlp.0.bias",
+        "t_embedder.mlp.2.weight",
+        "t_embedder.mlp.2.bias",
+        "final_layer.linear.weight",
+        "final_layer.linear.bias",
+        "final_layer.adaLN_modulation.1.bias",
+    }
+    missing = sorted(required_keys - set(state_dict.keys()))
+    if missing:
+        raise ValueError(f"RAE DiT checkpoint missing required keys: {missing}")
+    if init_policy == "io_only":
+        patch_size = tuple(int(v) for v in model.patch_size)
+        overlay = {
+            "patch_embedding.weight": _resize_rae_patch_embedding_weight(
+                state_dict["x_embedder.proj.weight"],
+                tuple(model_state["patch_embedding.weight"].shape),
+            ),
+            "patch_embedding.bias": _resize_tensor_to_shape(
+                state_dict["x_embedder.proj.bias"],
+                tuple(model_state["patch_embedding.bias"].shape),
+            ),
+            "head.head.weight": _resize_rae_head_weight(
+                state_dict["final_layer.linear.weight"],
+                tuple(model_state["head.head.weight"].shape),
+                patch_size,
+            ),
+            "head.head.bias": _resize_rae_head_bias(
+                state_dict["final_layer.linear.bias"],
+                tuple(model_state["head.head.bias"].shape),
+                patch_size,
+            ),
+        }
+    elif init_policy in {"rae_full", "full"}:
+        overlay = _build_rae_full_overlay(model, state_dict)
+    else:
+        raise ValueError(f"Unsupported video_dit_init_policy: {policy}")
+
+    merged_state = dict(model_state)
+    for key, value in overlay.items():
+        merged_state[key] = value.to(dtype=model_state[key].dtype)
+    model.load_state_dict(merged_state, strict=False)
+    logger.info(
+        "Overlayed video DiT params from RAE DiT checkpoint %s with policy=%s: %s%s",
+        rae_dit_path,
+        init_policy,
+        sorted(overlay.keys()),
+        "..." if len(overlay) > 12 else "",
+    )
+
+
 def _validate_dit_config(dit_config: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(dit_config, dict):
         raise ValueError(f"`dit_config` must be a dict, got {type(dit_config)}")
@@ -273,6 +616,8 @@ def load_wan22_ti2v_5b_components(
     load_text_encoder: bool = True,
     autoencoder_type: str = "wan_vae",
     autoencoder_config: dict[str, Any] | None = None,
+    video_dit_rae_init_path: str | None = None,
+    video_dit_init_policy: str | None = None,
     load_autoencoder: bool = True,
 ):
     logger.info("Loading Wan video components...")
@@ -302,12 +647,19 @@ def load_wan22_ti2v_5b_components(
     if load_autoencoder and autoencoder_key == "wan_vae":
         vae_config.download_if_necessary()
 
+    init_policy = str(video_dit_init_policy or "io_only")
     if skip_dit_load_from_pretrain:
         logger.info(
             "Skipping pretrained video DiT load (`skip_dit_load_from_pretrain=True`); "
             "initializing video expert randomly and expecting checkpoint override."
         )
         dit: WanVideoDiT = WanVideoDiT(**validated_dit_config).to(device=device, dtype=torch_dtype)
+        if video_dit_rae_init_path is not None:
+            _overlay_video_dit_from_rae_dit(
+                dit,
+                rae_dit_path=str(video_dit_rae_init_path),
+                policy=init_policy,
+            )
         dit_path = SKIPPED_PRETRAIN_SENTINEL
     else:
         dit_model_config.download_if_necessary()
@@ -318,6 +670,12 @@ def load_wan22_ti2v_5b_components(
             device=device,
             model_kwargs_override=validated_dit_config,
         )
+        if video_dit_rae_init_path is not None:
+            _overlay_video_dit_from_rae_dit(
+                dit,
+                rae_dit_path=str(video_dit_rae_init_path),
+                policy=init_policy,
+            )
         dit_path = str(dit_model_config.path)
     text_encoder: WanTextEncoder | None = None
     tokenizer: HuggingfaceTokenizer | None = None
