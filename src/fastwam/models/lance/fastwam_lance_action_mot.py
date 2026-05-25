@@ -326,6 +326,8 @@ class FastWAMLanceActionMoT(nn.Module):
             )
         if proprio.ndim != 2:
             raise ValueError(f"`proprio` must be [B,D], got {tuple(proprio.shape)}")
+        if proprio.shape[0] != context.shape[0]:
+            raise ValueError(f"`proprio` batch size must be {context.shape[0]}, got {proprio.shape[0]}")
         if proprio.shape[-1] != self.proprio_dim:
             raise ValueError(f"`proprio` last dim must be {self.proprio_dim}, got {proprio.shape[-1]}")
         token = self.proprio_encoder(proprio.to(device=self.device, dtype=self.torch_dtype)).unsqueeze(1)
@@ -353,6 +355,13 @@ class FastWAMLanceActionMoT(nn.Module):
                 context_mask = context_mask.unsqueeze(0)
             context = context.to(device=self.device, dtype=self.torch_dtype, non_blocking=True)
             context_mask = context_mask.to(device=self.device, dtype=torch.bool, non_blocking=True)
+        if context.ndim != 3:
+            raise ValueError(f"`context` must be [B,L,D], got {tuple(context.shape)}")
+        if context_mask.ndim != 2 or context_mask.shape != context.shape[:2]:
+            raise ValueError(
+                "`context_mask` must match context [B,L], "
+                f"got {tuple(context_mask.shape)} vs {tuple(context.shape[:2])}"
+            )
 
         if proprio is not None:
             if proprio.ndim == 1:
@@ -372,6 +381,15 @@ class FastWAMLanceActionMoT(nn.Module):
             raise ValueError(f"`sample['action']` must be [B,T,D], got {tuple(action.shape)}")
         if action.shape[-1] != self.action_dim:
             raise ValueError(f"Action dim mismatch: expected {self.action_dim}, got {action.shape[-1]}")
+        action_is_pad = sample.get("action_is_pad", None)
+        if action_is_pad is not None:
+            if action_is_pad.ndim != 2:
+                raise ValueError(f"`sample['action_is_pad']` must be [B,T], got {tuple(action_is_pad.shape)}")
+            if action_is_pad.shape[0] != action.shape[0] or action_is_pad.shape[1] != action.shape[1]:
+                raise ValueError(
+                    "`sample['action_is_pad']` shape mismatch: "
+                    f"got {tuple(action_is_pad.shape)} vs expected ({action.shape[0]}, {action.shape[1]})"
+                )
         action = action.to(device=self.device, dtype=self.torch_dtype, non_blocking=True)
         context, context_mask = self._prepare_context(
             context=sample.get("context"),
@@ -391,7 +409,6 @@ class FastWAMLanceActionMoT(nn.Module):
         pred = self.dit(noisy_action, timestep, context, context_mask)
 
         loss_token = F.mse_loss(pred.float(), target.float(), reduction="none").mean(dim=2)
-        action_is_pad = sample.get("action_is_pad", None)
         if action_is_pad is not None:
             action_is_pad = action_is_pad.to(device=self.device, dtype=torch.bool, non_blocking=True)
             valid = (~action_is_pad).to(device=loss_token.device, dtype=loss_token.dtype)

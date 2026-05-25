@@ -759,6 +759,8 @@ class FastWAMLance(nn.Module):
             )
         if proprio.ndim != 2:
             raise ValueError(f"`proprio` must be [B,D], got {tuple(proprio.shape)}")
+        if proprio.shape[0] != context.shape[0]:
+            raise ValueError(f"`proprio` batch size must be {context.shape[0]}, got {proprio.shape[0]}")
         if proprio.shape[-1] != self.proprio_dim:
             raise ValueError(f"`proprio` last dim must be {self.proprio_dim}, got {proprio.shape[-1]}")
         token = self.proprio_encoder(proprio.to(device=self.device, dtype=self.torch_dtype)).unsqueeze(1)
@@ -786,6 +788,13 @@ class FastWAMLance(nn.Module):
                 context_mask = context_mask.unsqueeze(0)
             context = context.to(device=self.device, dtype=self.torch_dtype, non_blocking=True)
             context_mask = context_mask.to(device=self.device, dtype=torch.bool, non_blocking=True)
+        if context.ndim != 3:
+            raise ValueError(f"`context` must be [B,L,D], got {tuple(context.shape)}")
+        if context_mask.ndim != 2 or context_mask.shape != context.shape[:2]:
+            raise ValueError(
+                "`context_mask` must match context [B,L], "
+                f"got {tuple(context_mask.shape)} vs {tuple(context.shape[:2])}"
+            )
 
         if proprio is not None:
             if proprio.ndim == 1:
@@ -900,6 +909,27 @@ class FastWAMLance(nn.Module):
             raise ValueError(f"`sample['action']` must be [B,T,D], got {tuple(action.shape)}")
         if action.shape[-1] != self.action_dim:
             raise ValueError(f"Action dim mismatch: expected {self.action_dim}, got {action.shape[-1]}")
+        batch_size = action.shape[0]
+        if video.shape[0] != batch_size:
+            raise ValueError(f"Batch mismatch between video and action: {video.shape[0]} vs {batch_size}")
+        image_is_pad = sample.get("image_is_pad", None)
+        if image_is_pad is not None:
+            if image_is_pad.ndim != 2:
+                raise ValueError(f"`sample['image_is_pad']` must be [B,T], got {tuple(image_is_pad.shape)}")
+            if image_is_pad.shape[0] != batch_size or image_is_pad.shape[1] != video.shape[2]:
+                raise ValueError(
+                    "`sample['image_is_pad']` shape mismatch: "
+                    f"got {tuple(image_is_pad.shape)} vs expected ({batch_size}, {video.shape[2]})"
+                )
+        action_is_pad = sample.get("action_is_pad", None)
+        if action_is_pad is not None:
+            if action_is_pad.ndim != 2:
+                raise ValueError(f"`sample['action_is_pad']` must be [B,T], got {tuple(action_is_pad.shape)}")
+            if action_is_pad.shape[0] != batch_size or action_is_pad.shape[1] != action.shape[1]:
+                raise ValueError(
+                    "`sample['action_is_pad']` shape mismatch: "
+                    f"got {tuple(action_is_pad.shape)} vs expected ({batch_size}, {action.shape[1]})"
+                )
         video = video.to(device=self.device, dtype=self.torch_dtype, non_blocking=True)
         action = action.to(device=self.device, dtype=self.torch_dtype, non_blocking=True)
         context, context_mask = self._prepare_context(
@@ -908,7 +938,6 @@ class FastWAMLance(nn.Module):
             proprio=sample.get("proprio"),
         )
 
-        batch_size = action.shape[0]
         input_latents = self._encode_video_latents(video, tiled=tiled)
         noise_video = torch.randn_like(input_latents)
         timestep_video = self.train_video_scheduler.sample_training_t(
@@ -942,7 +971,6 @@ class FastWAMLance(nn.Module):
             target_video_patches.float(),
             reduction="none",
         ).mean(dim=2)
-        image_is_pad = sample.get("image_is_pad", None)
         if image_is_pad is not None:
             image_is_pad = image_is_pad.to(device=self.device, dtype=torch.bool, non_blocking=True)
         loss_video_per_sample = self._compute_video_loss_per_sample(
@@ -957,7 +985,6 @@ class FastWAMLance(nn.Module):
         loss_video = (loss_video_per_sample * video_weight).mean()
 
         loss_token = F.mse_loss(pred_action.float(), target_action.float(), reduction="none").mean(dim=2)
-        action_is_pad = sample.get("action_is_pad", None)
         if action_is_pad is not None:
             action_is_pad = action_is_pad.to(device=self.device, dtype=torch.bool, non_blocking=True)
             valid = (~action_is_pad).to(device=loss_token.device, dtype=loss_token.dtype)
