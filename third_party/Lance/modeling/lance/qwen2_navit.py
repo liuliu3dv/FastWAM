@@ -21,6 +21,7 @@ from typing import List, Optional, Tuple
 from einops import rearrange
 
 import torch
+import torch.utils.checkpoint
 from torch import nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.flex_attention import flex_attention
@@ -837,6 +838,7 @@ class Qwen2Model(Qwen2PreTrainedModel):
             self.rotary_emb = Qwen2_5_VLRotaryEmbedding(config=config)
         else:
             self.rotary_emb = Qwen2RotaryEmbedding(config=config)
+        self.gradient_checkpointing = False
 
         # Initialize weights and apply final processing
         # self.post_init()  # NOTE too slow, not used in inference
@@ -883,14 +885,26 @@ class Qwen2Model(Qwen2PreTrainedModel):
 
         for decoder_layer in self.layers:
             attention_mask_ = attention_mask
-            packed_sequence = decoder_layer(
-                packed_sequence=packed_sequence,
-                sample_lens=sample_lens,
-                attention_mask=attention_mask_,
-                packed_position_embeddings=packed_position_embeddings,
-                **extra_inputs,
-                **kwargs,
-            )
+            if self.gradient_checkpointing and self.training:
+                packed_sequence = torch.utils.checkpoint.checkpoint(
+                    decoder_layer,
+                    packed_sequence,
+                    sample_lens,
+                    attention_mask_,
+                    packed_position_embeddings,
+                    use_reentrant=False,
+                    **extra_inputs,
+                    **kwargs,
+                )
+            else:
+                packed_sequence = decoder_layer(
+                    packed_sequence=packed_sequence,
+                    sample_lens=sample_lens,
+                    attention_mask=attention_mask_,
+                    packed_position_embeddings=packed_position_embeddings,
+                    **extra_inputs,
+                    **kwargs,
+                )
 
         if self.use_moe:
             packed_sequence_ = torch.zeros_like(packed_sequence)

@@ -98,6 +98,7 @@ def _load_lance_from_codebase(
     use_task_embedding: bool = False,
     use_modality_embedding: bool = False,
     timestep_shift: float = 1.0,
+    use_gradient_checkpointing: bool = True,
     skip_lance_load_from_pretrain: bool = False,
 ):
     _prepend_import_path(lance_code_path)
@@ -124,6 +125,7 @@ def _load_lance_from_codebase(
     llm_config.apply_qwen_2_5_vl_pos_emb = apply_qwen_2_5_vl_pos_emb
 
     language_model = Qwen2ForCausalLM(llm_config)
+    language_model.model.gradient_checkpointing = bool(use_gradient_checkpointing)
     if copy_init_moe:
         language_model.init_moe()
     training_args = TrainingArguments(
