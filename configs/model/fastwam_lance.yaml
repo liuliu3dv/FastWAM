@@ -1,0 +1,52 @@
+_target_: fastwam.runtime.create_fastwam_lance
+lance_code_path: third_party/Lance
+model_path: /horizon-bucket/robot_lab/users/nemo.liu-labs/checkpoints/Lance/Lance_3B_Video
+tokenizer_max_len: 128
+proprio_dim: ${data.train.processor.proprio_output_dim}
+action_dim: ${data.train.processor.action_output_dim}
+context_dim: 4096
+freq_dim: 256
+max_position_embeddings: 8192
+dropout: 0.0
+skip_lance_load_from_pretrain: false
+
+lance_loader:
+  layer_module: Qwen2MoTDecoderLayer
+  llm_qk_norm: true
+  llm_qk_norm_und: true
+  llm_qk_norm_gen: true
+  tie_word_embeddings: false
+  freeze_und: false
+  visual_gen: true
+  visual_und: false
+  max_num_frames: 33
+  max_latent_size: 64
+  vae_z_channels: 48
+  latent_patch_size: [1, 1, 1]
+  vit_max_num_patch_per_side: 70
+  connector_act: gelu_pytorch_tanh
+  interpolate_pos: false
+  apply_qwen_2_5_vl_pos_emb: false
+  apply_chat_template: false
+  vae_model_type: wan
+  copy_init_moe: true
+  use_flex: true
+  num_replicate: 1
+  num_shard: 1
+  use_task_embedding: false
+  use_modality_embedding: false
+  timestep_shift: 1.0
+
+video_scheduler:
+  train_shift: 5.0
+  infer_shift: 5.0
+  num_train_timesteps: 1000
+
+action_scheduler:
+  train_shift: 5.0
+  infer_shift: 5.0
+  num_train_timesteps: 1000
+
+loss:
+  lambda_video: 1.0
+  lambda_action: 1.0

@@ -30,7 +30,7 @@ from torch.distributed._functional_collectives import AsyncCollectiveTensor
 from torch.distributed._tensor.api import DTensor
 
 _WORK_DIR: str | None = None
-_DEFAULT_WORK_DIR = "./runs/"
+_DEFAULT_WORK_DIR = "/job_data/runs/"
 
 
 def register_work_dir(path: str | os.PathLike | None) -> None:

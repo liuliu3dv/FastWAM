@@ -4,8 +4,11 @@ import logging
 import os
 import sys
 import time
+import hashlib
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlparse
+from urllib.request import urlretrieve
 
 import hydra
 import numpy as np
@@ -86,15 +89,51 @@ def _resolve_eval_device(cfg: DictConfig) -> str:
     return "cuda" if torch.cuda.is_available() else "cpu"
 
 
-def _resolve_dataset_stats_path(cfg: DictConfig) -> Path:
+def _is_remote_checkpoint(path_or_url: str) -> bool:
+    parsed = urlparse(str(path_or_url))
+    return parsed.scheme in {"http", "https"}
+
+
+def _resolve_local_checkpoint_path(ckpt: str) -> Path:
+    ckpt_str = str(ckpt)
+    if not _is_remote_checkpoint(ckpt_str):
+        return Path(os.path.expanduser(os.path.expandvars(ckpt_str))).resolve()
+
+    parsed = urlparse(ckpt_str)
+    filename = Path(parsed.path).name or "checkpoint.pt"
+    url_hash = hashlib.sha256(ckpt_str.encode("utf-8")).hexdigest()[:12]
+    cache_root = Path(os.path.expanduser("~/.cache/fastwam/remote_checkpoints"))
+    cache_root.mkdir(parents=True, exist_ok=True)
+    cached_dir = cache_root / url_hash
+    cached_dir.mkdir(parents=True, exist_ok=True)
+    cached_path = cached_dir / filename
+    if not cached_path.exists():
+        logging.info("Downloading remote checkpoint: %s -> %s", ckpt_str, cached_path)
+        urlretrieve(ckpt_str, cached_path)
+    parsed_parent = Path(parsed.path).parent
+    if parsed_parent.name == "weights":
+        stats_parent = parsed_parent.parent.parent
+    else:
+        stats_parent = parsed_parent.parent
+    dataset_stats_url = parsed._replace(path=str(stats_parent / "dataset_stats.json")).geturl()
+    dataset_stats_path = cached_dir / "dataset_stats.json"
+    if not dataset_stats_path.exists():
+        try:
+            logging.info("Downloading remote dataset stats: %s -> %s", dataset_stats_url, dataset_stats_path)
+            urlretrieve(dataset_stats_url, dataset_stats_path)
+        except Exception as exc:
+            logging.warning("Failed to download remote dataset stats from %s: %s", dataset_stats_url, exc)
+    return cached_path.resolve()
+
+
+def _resolve_dataset_stats_path(cfg: DictConfig, ckpt_path: Path) -> Path:
     explicit = cfg.EVALUATION.get("dataset_stats_path")
     candidates: list[Path] = []
 
     if explicit is not None:
         candidates.append(Path(os.path.expanduser(os.path.expandvars(str(explicit)))))
 
-    ckpt = Path(os.path.expanduser(os.path.expandvars(str(cfg.ckpt))))
-    for parent in list(ckpt.parents)[:4]:
+    for parent in list(ckpt_path.parents)[:4]:
         candidates.append(parent / "dataset_stats.json")
 
     seen = set()
@@ -115,8 +154,9 @@ def _resolve_dataset_stats_path(cfg: DictConfig) -> Path:
 
 
 def _load_model_checkpoint(model: torch.nn.Module, ckpt: str) -> None:
-    model.load_checkpoint(ckpt)
-    logging.info("Loaded checkpoint via model.load_checkpoint: %s", ckpt)
+    ckpt_path = _resolve_local_checkpoint_path(ckpt)
+    model.load_checkpoint(str(ckpt_path))
+    logging.info("Loaded checkpoint via model.load_checkpoint: %s", ckpt_path)
     return
 
     # deprecated legacy checkpoint loading
@@ -695,13 +735,14 @@ def eval_single_process(cfg: DictConfig):
             "Use run_libero_manager/run_libero_parallel_test.sh for multi-GPU task parallelism."
         )
 
+    ckpt_path = _resolve_local_checkpoint_path(str(cfg.ckpt))
     model_device = _resolve_eval_device(cfg)
     model_dtype = _mixed_precision_to_model_dtype(cfg.get("mixed_precision", "bf16"))
     model = instantiate(cfg.model, model_dtype=model_dtype, device=model_device)
-    _load_model_checkpoint(model, str(cfg.ckpt))
+    _load_model_checkpoint(model, str(ckpt_path))
     model = model.to(model_device).eval()
 
-    dataset_stats_path = _resolve_dataset_stats_path(cfg)
+    dataset_stats_path = _resolve_dataset_stats_path(cfg, ckpt_path)
     dataset_stats = load_dataset_stats_from_json(str(dataset_stats_path))
     processor: FastWAMProcessor = instantiate(cfg.data.train.processor).eval()
     processor.set_normalizer_from_stats(dataset_stats)

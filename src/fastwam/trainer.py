@@ -11,7 +11,7 @@ import numpy as np
 import torch
 from accelerate import Accelerator
 from omegaconf import DictConfig
-from PIL import Image
+from PIL import Image, ImageDraw
 from torch.optim.lr_scheduler import ConstantLR, CosineAnnealingLR, LinearLR, SequentialLR
 from torch.utils.tensorboard import SummaryWriter
 from torch.utils.data import DataLoader
@@ -44,6 +44,7 @@ class Wan22Trainer:
         self.save_every = int(cfg.save_every)
         self.eval_every = int(cfg.eval_every)
         self.eval_num_inference_steps = int(cfg.eval_num_inference_steps)
+        self.tb_visualize_every = int(cfg.get("tb_visualize_every", 1000))
         self.gradient_accumulation_steps = int(cfg.gradient_accumulation_steps)
         self.max_grad_norm = float(cfg.max_grad_norm)
         self.seed = int(cfg.seed)
@@ -182,6 +183,31 @@ class Wan22Trainer:
             if isinstance(value, (int, float)):
                 self.tb_writer.add_scalar(key, value, self.global_step)
         self.tb_writer.flush()
+
+    def _tensorboard_log_visualization(self, image_tensor: torch.Tensor, *, tag: str = "eval/visualization"):
+        if self.tb_writer is None:
+            return
+        if image_tensor.ndim != 3 or image_tensor.shape[0] != 3:
+            raise ValueError(
+                f"Expected visualization image tensor with shape [3, H, W], got {tuple(image_tensor.shape)}"
+            )
+
+        image_tensor = image_tensor.detach().float().clamp(0.0, 1.0).cpu()
+        self.tb_writer.add_image(tag, image_tensor, self.global_step)
+        self.tb_writer.flush()
+
+    @staticmethod
+    def _annotate_preview_frame(frame: Image.Image, labels: list[str]) -> Image.Image:
+        annotated = frame.convert("RGB").copy()
+        draw = ImageDraw.Draw(annotated)
+        width, height = annotated.size
+        panel_width = max(width // max(len(labels), 1), 1)
+        text_y = 10
+        for idx, label in enumerate(labels):
+            x0 = idx * panel_width
+            draw.rectangle((x0 + 6, text_y - 4, x0 + 70, text_y + 16), fill=(0, 0, 0))
+            draw.text((x0 + 10, text_y), label, fill=(255, 255, 255))
+        return annotated
 
     def _finish_wandb(self):
         if self.wandb_run is None:
@@ -420,9 +446,11 @@ class Wan22Trainer:
         was_dit_training = model.dit.training
         model.eval()
 
-        # eval_index = (self.global_step + self.accelerator.process_index) % len(self.val_dataset)
-        rng = torch.Generator(device="cpu").manual_seed(self.global_step + self.accelerator.process_index)
-        eval_index = torch.randint(0, len(self.val_dataset), (1,), generator=rng).item()
+        if bool(self.cfg.get("eval_use_fixed_sample", True)):
+            eval_index = int(self.cfg.get("eval_fixed_index", 0)) % len(self.val_dataset)
+        else:
+            rng = torch.Generator(device="cpu").manual_seed(self.global_step + self.accelerator.process_index)
+            eval_index = torch.randint(0, len(self.val_dataset), (1,), generator=rng).item()
         sample = self._to_batched_eval_sample(self.val_dataset[eval_index])
 
         # 1. training loss
@@ -437,6 +465,81 @@ class Wan22Trainer:
         proprio = sample["proprio"][0, 0] if "proprio" in sample and sample["proprio"] is not None else None # from [1, T, d] to [d]
         input_image = video0[:, 0].unsqueeze(0)
         _, num_frames, _, _ = video0.shape
+
+        if not hasattr(model, "infer") and hasattr(model, "infer_action"):
+            action_l1 = None
+            action_l2 = None
+            if action is not None and sample["action_horizon"] is not None:
+                infer_kwargs = {
+                    "input_image": input_image,
+                    "action_horizon": sample["action_horizon"],
+                    "proprio": proprio,
+                    "num_inference_steps": self.eval_num_inference_steps,
+                    "seed": 42,
+                    "tiled": False,
+                }
+                if sample["context"] is not None:
+                    infer_kwargs["prompt"] = None
+                    infer_kwargs["context"] = sample["context"][0]
+                    infer_kwargs["context_mask"] = sample["context_mask"][0]
+                else:
+                    infer_kwargs["prompt"] = prompt
+
+                with torch.inference_mode():
+                    pred = model.infer_action(**infer_kwargs)
+                pred_action = pred.get("action", None)
+                if isinstance(pred_action, torch.Tensor):
+                    pred_action = pred_action.detach().to(device="cpu", dtype=torch.float32)
+                    gt_action = action.detach().to(device="cpu", dtype=torch.float32)
+                    if pred_action.shape == gt_action.shape:
+                        action_diff = pred_action - gt_action
+                        action_l1 = action_diff.abs().mean().item()
+                        action_l2 = action_diff.pow(2).mean().item()
+                    else:
+                        logger.warning(
+                            "Skipping Lance action eval metrics due to shape mismatch: pred=%s gt=%s",
+                            tuple(pred_action.shape),
+                            tuple(gt_action.shape),
+                        )
+
+            local_metrics = torch.tensor(
+                [
+                    float(val_loss),
+                    float(action_l2) if action_l2 is not None else -1.0,
+                    float(action_l1) if action_l1 is not None else -1.0,
+                ],
+                device=self.accelerator.device,
+                dtype=torch.float32,
+            ).unsqueeze(0)
+            gathered_metrics = self.accelerator.gather_for_metrics(local_metrics)
+            mean_metrics = gathered_metrics.mean(dim=0)
+
+            if was_dit_training:
+                self._set_dit_only_train_mode()
+
+            result = {
+                "eval_index": int(eval_index),
+                "val_loss": float(mean_metrics[0].item()),
+                "psnr_rg": float("nan"),
+                "ssim_rg": float("nan"),
+                "psnr_rd": float("nan"),
+                "ssim_rd": float("nan"),
+                "psnr_dg": float("nan"),
+                "ssim_dg": float("nan"),
+                "video_path": "",
+            }
+            if action_l2 is not None:
+                result["action_l2"] = float(mean_metrics[1].item())
+            if action_l1 is not None:
+                result["action_l1"] = float(mean_metrics[2].item())
+
+            del sample
+            if action is not None:
+                del action
+            if proprio is not None:
+                del proprio
+            self._maybe_clear_cuda_cache()
+            return result
 
         # 2. inference and video saving
         infer_kwargs = {
@@ -566,6 +669,21 @@ class Wan22Trainer:
         )
         save_mp4(stitched_frames, video_path, fps=8)
 
+        if (
+            self.accelerator.is_main_process
+            and self.tb_writer is not None
+            and self.tb_visualize_every > 0
+            and self.global_step % self.tb_visualize_every == 0
+        ):
+            preview_frame = self._annotate_preview_frame(
+                stitched_frames[0],
+                labels=["pred", "vae", "gt"],
+            )
+            self._tensorboard_log_visualization(
+                pil_frames_to_video_tensor([preview_frame])[:, 0],
+                tag="eval/rollout_preview",
+            )
+
         local_metrics = torch.tensor(
             [
                 float(val_loss),
@@ -590,6 +708,7 @@ class Wan22Trainer:
             self._set_dit_only_train_mode()
 
         result = {
+            "eval_index": int(eval_index),
             "val_loss": float(mean_metrics[0].item()),
             "psnr_rg": float(mean_metrics[1].item()),
             "ssim_rg": float(mean_metrics[2].item()),
@@ -788,11 +907,14 @@ class Wan22Trainer:
                             self._wandb_log(train_payload)
                             self._tensorboard_log(train_payload)
 
-                        if (
-                            self.eval_every > 0
-                            and self.val_dataset is not None
-                            and self.global_step % self.eval_every == 0
-                        ):
+                        should_run_eval = False
+                        if self.val_dataset is not None:
+                            if self.eval_every > 0 and self.global_step % self.eval_every == 0:
+                                should_run_eval = True
+                            if self.tb_visualize_every > 0 and self.global_step % self.tb_visualize_every == 0:
+                                should_run_eval = True
+
+                        if should_run_eval:
                             metrics = self.evaluate()
                             self.accelerator.wait_for_everyone()
                             if metrics is not None and self.accelerator.is_main_process:

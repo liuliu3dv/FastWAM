@@ -1,0 +1,23 @@
+# @package _global_
+
+defaults:
+  - override /data: libero_2cam
+  - override /model: fastwam_lance
+  - _self_
+
+# Low-memory 5090 training profile for Lance uncond world-model training on Libero.
+# Keep per-GPU micro-batch at 1 and use accumulation for a stable effective batch.
+batch_size: 1
+num_workers: 2
+
+lr_scheduler_type: "cosine"
+learning_rate: 1e-4
+num_epochs: 10
+max_steps: null
+log_every: 10
+save_every: 2000
+eval_every: 0
+
+gradient_accumulation_steps: 2
+weight_decay: 1e-2
+resume: null

@@ -380,6 +380,166 @@ def create_fastwam_idm(
     )
 
 
+def create_fastwam_lance(
+    lance_code_path: str,
+    model_path: str,
+    action_dim: int,
+    context_dim: int,
+    proprio_dim: int | None = None,
+    tokenizer_max_len: int = 512,
+    action_scheduler=None,
+    video_scheduler=None,
+    loss=None,
+    lance_loader=None,
+    freq_dim: int = 256,
+    max_position_embeddings: int = 8192,
+    dropout: float = 0.0,
+    skip_lance_load_from_pretrain: bool = False,
+    model_dtype: torch.dtype = torch.bfloat16,
+    device: str = "cuda",
+    **ignored_wan_kwargs,
+):
+    del tokenizer_max_len
+    if ignored_wan_kwargs:
+        logger.info(
+            "Ignoring Wan-specific FastWAM config keys for Lance backend: %s",
+            sorted(ignored_wan_kwargs.keys()),
+        )
+    from .models.lance.fastwam_lance import FastWAMLance
+
+    if isinstance(action_scheduler, DictConfig):
+        action_scheduler = OmegaConf.to_container(action_scheduler, resolve=True)
+    if action_scheduler is None:
+        raise ValueError("`action_scheduler` is required for FastWAMLance.")
+    if not isinstance(action_scheduler, dict):
+        raise ValueError(f"`action_scheduler` must be dict-like, got {type(action_scheduler)}")
+    required_action_scheduler_keys = {"train_shift", "infer_shift", "num_train_timesteps"}
+    missing_keys = required_action_scheduler_keys - set(action_scheduler.keys())
+    if missing_keys:
+        raise ValueError(
+            f"`action_scheduler` missing required keys: {sorted(missing_keys)}. "
+            "Expected keys: train_shift, infer_shift, num_train_timesteps."
+        )
+
+    if isinstance(video_scheduler, DictConfig):
+        video_scheduler = OmegaConf.to_container(video_scheduler, resolve=True)
+    if video_scheduler is None:
+        video_scheduler = {}
+    if not isinstance(video_scheduler, dict):
+        raise ValueError(f"`video_scheduler` must be dict-like, got {type(video_scheduler)}")
+
+    if isinstance(loss, DictConfig):
+        loss = OmegaConf.to_container(loss, resolve=True)
+    if loss is None:
+        loss = {}
+    if not isinstance(loss, dict):
+        raise ValueError(f"`loss` must be dict-like, got {type(loss)}")
+
+    if isinstance(lance_loader, DictConfig):
+        lance_loader = OmegaConf.to_container(lance_loader, resolve=True)
+    if lance_loader is None:
+        lance_loader = {}
+    if not isinstance(lance_loader, dict):
+        raise ValueError(f"`lance_loader` must be dict-like, got {type(lance_loader)}")
+
+    return FastWAMLance.from_lance_pretrained(
+        lance_code_path=lance_code_path,
+        model_path=model_path,
+        action_dim=int(action_dim),
+        context_dim=int(context_dim),
+        proprio_dim=(None if proprio_dim is None else int(proprio_dim)),
+        device=device,
+        torch_dtype=model_dtype,
+        freq_dim=int(freq_dim),
+        max_position_embeddings=int(max_position_embeddings),
+        dropout=float(dropout),
+        action_train_shift=float(action_scheduler["train_shift"]),
+        action_infer_shift=float(action_scheduler["infer_shift"]),
+        action_num_train_timesteps=int(action_scheduler["num_train_timesteps"]),
+        video_train_shift=float(video_scheduler.get("train_shift", 5.0)),
+        video_infer_shift=float(video_scheduler.get("infer_shift", 5.0)),
+        video_num_train_timesteps=int(video_scheduler.get("num_train_timesteps", 1000)),
+        loss_lambda_video=float(loss.get("lambda_video", 1.0)),
+        loss_lambda_action=float(loss.get("lambda_action", 1.0)),
+        skip_lance_load_from_pretrain=bool(skip_lance_load_from_pretrain),
+        lance_loader=lance_loader,
+    )
+
+
+def create_fastwam_lance_action_mot(
+    lance_code_path: str,
+    model_path: str,
+    action_dim: int,
+    context_dim: int,
+    proprio_dim: int | None = None,
+    tokenizer_max_len: int = 512,
+    action_scheduler=None,
+    loss=None,
+    lance_loader=None,
+    freq_dim: int = 256,
+    max_position_embeddings: int = 8192,
+    dropout: float = 0.0,
+    skip_lance_load_from_pretrain: bool = False,
+    model_dtype: torch.dtype = torch.bfloat16,
+    device: str = "cuda",
+    **ignored_wan_kwargs,
+):
+    del tokenizer_max_len
+    if ignored_wan_kwargs:
+        logger.info(
+            "Ignoring Wan-specific FastWAM config keys for Lance Action-MoT backend: %s",
+            sorted(ignored_wan_kwargs.keys()),
+        )
+    from .models.lance.fastwam_lance_action_mot import FastWAMLanceActionMoT
+
+    if isinstance(action_scheduler, DictConfig):
+        action_scheduler = OmegaConf.to_container(action_scheduler, resolve=True)
+    if action_scheduler is None:
+        raise ValueError("`action_scheduler` is required for FastWAMLanceActionMoT.")
+    if not isinstance(action_scheduler, dict):
+        raise ValueError(f"`action_scheduler` must be dict-like, got {type(action_scheduler)}")
+    required_action_scheduler_keys = {"train_shift", "infer_shift", "num_train_timesteps"}
+    missing_keys = required_action_scheduler_keys - set(action_scheduler.keys())
+    if missing_keys:
+        raise ValueError(
+            f"`action_scheduler` missing required keys: {sorted(missing_keys)}. "
+            "Expected keys: train_shift, infer_shift, num_train_timesteps."
+        )
+
+    if isinstance(loss, DictConfig):
+        loss = OmegaConf.to_container(loss, resolve=True)
+    if loss is None:
+        loss = {}
+    if not isinstance(loss, dict):
+        raise ValueError(f"`loss` must be dict-like, got {type(loss)}")
+
+    if isinstance(lance_loader, DictConfig):
+        lance_loader = OmegaConf.to_container(lance_loader, resolve=True)
+    if lance_loader is None:
+        lance_loader = {}
+    if not isinstance(lance_loader, dict):
+        raise ValueError(f"`lance_loader` must be dict-like, got {type(lance_loader)}")
+
+    return FastWAMLanceActionMoT.from_lance_pretrained(
+        lance_code_path=lance_code_path,
+        model_path=model_path,
+        action_dim=int(action_dim),
+        context_dim=int(context_dim),
+        proprio_dim=(None if proprio_dim is None else int(proprio_dim)),
+        device=device,
+        torch_dtype=model_dtype,
+        freq_dim=int(freq_dim),
+        max_position_embeddings=int(max_position_embeddings),
+        dropout=float(dropout),
+        action_train_shift=float(action_scheduler["train_shift"]),
+        action_infer_shift=float(action_scheduler["infer_shift"]),
+        action_num_train_timesteps=int(action_scheduler["num_train_timesteps"]),
+        loss_lambda_action=float(loss.get("lambda_action", 1.0)),
+        skip_lance_load_from_pretrain=bool(skip_lance_load_from_pretrain),
+        lance_loader=lance_loader,
+    )
+
+
 def build_datasets(data_cfg: DictConfig):
     train_ds = instantiate(data_cfg.train)
     if data_cfg.get("val") is None:
