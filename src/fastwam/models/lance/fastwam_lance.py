@@ -850,14 +850,33 @@ class FastWAMLance(nn.Module):
         image_is_pad: Optional[torch.Tensor],
         latent_shape: tuple[int, int, int],
     ) -> torch.Tensor:
-        batch_size, _, _ = loss_token.shape
+        if loss_token.ndim == 3:
+            loss_token = loss_token.mean(dim=2)
+        if loss_token.ndim != 2:
+            raise ValueError(f"`loss_token` must be [B,N] or [B,N,D], got {tuple(loss_token.shape)}")
+        batch_size, num_tokens = loss_token.shape
         latent_t, latent_h, latent_w = latent_shape
+        expected_tokens = latent_t * latent_h * latent_w
+        if num_tokens != expected_tokens:
+            raise ValueError(
+                f"Video loss token count mismatch: got {num_tokens}, expected {expected_tokens} "
+                f"from latent_shape={latent_shape}."
+            )
         loss_token = loss_token.view(batch_size, latent_t, latent_h * latent_w)
         loss_step = loss_token.mean(dim=2)
         if image_is_pad is None:
             return loss_step.mean(dim=1)
 
         temporal_factor = int(getattr(self.vae, "temporal_downsample_factor", 4))
+        if temporal_factor <= 0:
+            raise ValueError(f"`vae.temporal_downsample_factor` must be positive, got {temporal_factor}.")
+        if image_is_pad.shape[1] < 1:
+            raise ValueError("`image_is_pad` must contain at least one frame.")
+        if (image_is_pad.shape[1] - 1) % temporal_factor != 0:
+            raise ValueError(
+                "Cannot align `image_is_pad` with video latent steps: "
+                f"num_frames={image_is_pad.shape[1]}, temporal_downsample_factor={temporal_factor}."
+            )
         tail_is_pad = image_is_pad[:, 1:]
         latent_tail_is_pad = tail_is_pad.view(image_is_pad.shape[0], -1, temporal_factor).all(dim=2)
         video_is_pad = torch.cat([image_is_pad[:, :1], latent_tail_is_pad], dim=1)
