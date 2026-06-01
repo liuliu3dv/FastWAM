@@ -6,6 +6,7 @@ from typing import Any, Optional, Sequence, Union
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.attention.flex_attention import create_block_mask
 
 from fastwam.models.wan22.schedulers.scheduler_continuous import WanContinuousFlowMatchScheduler
 from fastwam.models.wan22.wan_video_dit import sinusoidal_embedding_1d
@@ -17,6 +18,88 @@ logger = get_logger(__name__)
 class TensorMaskList(list):
     def to(self, *args, **kwargs):
         return TensorMaskList([mask.to(*args, **kwargs) for mask in self])
+
+
+def _create_fastwam_lance_block_mask(
+    *,
+    sample_lens: list[int],
+    context_lens: list[int],
+    video_len: int,
+    first_frame_video_len: int,
+    device: torch.device,
+    num_heads: int,
+    block_size: int = 128,
+):
+    """Build the FastWAM Lance packed attention mask for flex attention.
+
+    The packed sequence is [context][video][action]:
+    - context tokens stay a conditioning prefix and cannot attend to video/action tokens;
+    - video tokens attend to context and all video tokens, matching Lance's noise-token DiT path;
+    - action tokens attend to context, action, and first-frame video tokens only.
+    """
+    if len(sample_lens) != len(context_lens):
+        raise ValueError("`sample_lens` and `context_lens` must have the same length.")
+    if not sample_lens:
+        raise ValueError("Cannot build a block mask for an empty packed batch.")
+
+    sample_ids = []
+    video_starts_by_token = []
+    first_frame_video_ends_by_token = []
+    action_starts_by_token = []
+    offset = 0
+    for sample_idx, (sample_len, context_len) in enumerate(zip(sample_lens, context_lens), start=1):
+        video_start = offset + int(context_len)
+        action_start = video_start + int(video_len)
+        first_frame_video_end = video_start + int(first_frame_video_len)
+        sample_ids.extend([sample_idx] * int(sample_len))
+        video_starts_by_token.extend([video_start] * int(sample_len))
+        first_frame_video_ends_by_token.extend([first_frame_video_end] * int(sample_len))
+        action_starts_by_token.extend([action_start] * int(sample_len))
+        offset += int(sample_len)
+
+    sample_ids = torch.tensor(sample_ids, device=device, dtype=torch.long)
+    video_starts_by_token = torch.tensor(video_starts_by_token, device=device, dtype=torch.long)
+    first_frame_video_ends_by_token = torch.tensor(
+        first_frame_video_ends_by_token,
+        device=device,
+        dtype=torch.long,
+    )
+    action_starts_by_token = torch.tensor(action_starts_by_token, device=device, dtype=torch.long)
+    total_len = int(offset)
+
+    def mask_mod(b, h, q_idx, kv_idx):
+        del b, h
+        same_sample = sample_ids[q_idx] == sample_ids[kv_idx]
+
+        q_video_start = video_starts_by_token[q_idx]
+        q_action_start = action_starts_by_token[q_idx]
+        kv_action_start = action_starts_by_token[kv_idx]
+        kv_first_frame_video_end = first_frame_video_ends_by_token[kv_idx]
+
+        query_is_context = q_idx < q_video_start
+        key_is_video_or_action = kv_idx >= q_video_start
+        query_before_action = q_idx < q_action_start
+        key_is_action = kv_idx >= kv_action_start
+        query_is_action = q_idx >= q_action_start
+        key_is_non_first_frame_video = (kv_idx >= kv_first_frame_video_end) & (kv_idx < kv_action_start)
+
+        return (
+            same_sample
+            & ~(query_is_context & key_is_video_or_action)
+            & ~(query_before_action & key_is_action)
+            & ~(query_is_action & key_is_non_first_frame_video)
+        )
+
+    return create_block_mask(
+        mask_mod,
+        B=1,
+        H=int(num_heads),
+        Q_LEN=total_len,
+        KV_LEN=total_len,
+        device=device,
+        BLOCK_SIZE=block_size,
+        _compile=True,
+    )
 
 
 def _prepend_import_path(path: str | os.PathLike[str]) -> Path:
@@ -504,11 +587,11 @@ class LanceUncondDenoiser(nn.Module):
         packed_chunks: list[torch.Tensor] = []
         sample_lens: list[int] = []
         packed_position_ids: list[torch.Tensor] = []
-        attention_masks: list[torch.Tensor] = []
         und_indexes: list[torch.Tensor] = []
         gen_indexes: list[torch.Tensor] = []
         video_indexes: list[torch.Tensor] = []
         action_indexes: list[torch.Tensor] = []
+        context_lens: list[int] = []
         offset = 0
         for batch_idx in range(batch_size):
             valid_context = context_emb[batch_idx][context_mask[batch_idx]]
@@ -521,17 +604,12 @@ class LanceUncondDenoiser(nn.Module):
                     f"{self.max_position_embeddings}."
                 )
 
-            mask = self._dense_mask(seq_len, chunk.device)
             video_start = context_len
             action_start = context_len + video_len
-            # Preserve uncond semantics: video tokens cannot attend to action tokens.
-            mask[:action_start, action_start:] = float("-inf")
-            # Action tokens attend to context, all action tokens, and first-frame video tokens only.
-            mask[action_start:, video_start + first_frame_video_len:action_start] = float("-inf")
-            attention_masks.append(mask)
 
             packed_chunks.append(chunk)
             sample_lens.append(int(seq_len))
+            context_lens.append(int(context_len))
             packed_position_ids.append(torch.arange(seq_len, device=chunk.device, dtype=torch.long))
             if context_len > 0:
                 und_indexes.append(torch.arange(offset, offset + context_len, device=chunk.device))
@@ -558,11 +636,20 @@ class LanceUncondDenoiser(nn.Module):
                 packed_und_token_indexes=packed_und_token_indexes,
                 packed_gen_token_indexes=packed_gen_token_indexes,
             )
+        num_heads = int(getattr(self.lance.language_model.config, "num_attention_heads"))
+        attention_mask = _create_fastwam_lance_block_mask(
+            sample_lens=sample_lens,
+            context_lens=context_lens,
+            video_len=video_len,
+            first_frame_video_len=first_frame_video_len,
+            device=packed_sequence.device,
+            num_heads=num_heads,
+        )
 
         hidden = self.lance.language_model(
             packed_sequence=packed_sequence,
             sample_lens=sample_lens,
-            attention_mask=TensorMaskList(attention_masks),
+            attention_mask=attention_mask,
             packed_position_ids=packed_position_ids_tensor,
             mode_forward="validation",
             **extra_inputs,

@@ -887,10 +887,16 @@ class Wan22Trainer:
                             if global_loss_metrics:
                                 detail_str = " ".join([f"{k}={v:.4f}" for k, v in sorted(global_loss_metrics.items())])
                                 description += detail_str + " "
-                            description += "lr=%.2e speed=%.2f step/s, %.2f samples/s eta=%s" % (
+                            samples_per_sec = (
+                                steps_per_sec
+                                * self.batch_size
+                                * self.accelerator.num_processes
+                                * self.gradient_accumulation_steps
+                            )
+                            description += "lr=%.2e speed=%.2f opt_step/s, %.2f samples/s eta=%s" % (
                                 current_lr,
                                 steps_per_sec,
-                                steps_per_sec * self.batch_size * self.accelerator.num_processes,
+                                samples_per_sec,
                                 eta_str,
                             )
                             logger.info(description)
@@ -900,7 +906,11 @@ class Wan22Trainer:
                                 "train/grad_norm": global_grad_norm,
                                 "train/lr": current_lr,
                                 "performance/steps_per_sec": steps_per_sec,
-                                "performance/samples_per_sec": steps_per_sec * self.batch_size * self.accelerator.num_processes,
+                                "performance/samples_per_sec": samples_per_sec,
+                                "performance/micro_batch_size_per_gpu": self.batch_size,
+                                "performance/effective_batch_size": self.batch_size
+                                * self.accelerator.num_processes
+                                * self.gradient_accumulation_steps,
                             }
                             for key, value in global_loss_metrics.items():
                                 train_payload[f"train/{key}"] = value
